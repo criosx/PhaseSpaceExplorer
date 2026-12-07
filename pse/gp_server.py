@@ -1,15 +1,19 @@
+from contextlib import closing
 from flask import Flask, jsonify
 from flask import abort, request
-from pse.broker_worker import PSEBrokerWorker, PSEPointService
+from pse.gp import Gp as GpObject
+import socket
+from threading import Thread
 import sys
 
 DEFAULT_PORT = 5025
 
 
-class GpServerBase:
+class GpServer:
     def __init__(self):
-        self.gpo: PSEPointService | None = None
+        self.gpo = None
         self.port = None
+        self.p = None
         self.task_dict = {
             'progress': "0%",
             'cancelled': True,
@@ -18,16 +22,9 @@ class GpServerBase:
         self.app = Flask(__name__)
         self.add_routes()
 
-    def _on_service_started(self, service):
-        pass
-
-    def _on_service_stopped(self):
-        pass
-
     def add_routes(self):
         self.app.add_url_rule("/", view_func=self.default, methods=['GET'])
         self.app.add_url_rule("/get_status", view_func=self.get_status, methods=['GET'])
-        self.app.add_url_rule("/get_info", view_func=self.get_info, methods=['GET'])
         self.app.add_url_rule('/resume_pse', view_func=self.resume_pse, methods=['POST'])
         self.app.add_url_rule('/pause_pse', view_func=self.pause_pse, methods=['GET'])
         self.app.add_url_rule('/start_pse', view_func=self.start_pse, methods=['POST'])
@@ -39,44 +36,52 @@ class GpServerBase:
         data = request.get_json()
         if data is None or not isinstance(data, dict):
             abort(400, description='No valid data received.')
-        if self.gpo is not None and not self.task_dict.get('cancelled', True):
+        if self.p is not None and self.p.is_alive():
             abort(400, description='Another PSE optimization is already running.')
+        if self.p is not None and not self.p.is_alive():
+            # clean up finished threads
+            self.p.join(timeout=0)
+            self.p = None
         return data
 
     def default(self):
         return "Server is running on port {}".format(self.port)
 
     def get_status(self):
-        if self.gpo is not None:
-            return self.gpo.task_dict.get('status', 'running')
-        return "idle"
-
-    def get_info(self):
-        from pse.broker_worker import ACQUISITION_FUNCTIONS
-        return jsonify({
-            "has_service": self.gpo is not None,
-            "status": self.gpo.task_dict.get('status', 'running') if self.gpo else "idle",
-            "storage_path": str(self.gpo.spath) if self.gpo else None,
-            "acquisition_functions": list(ACQUISITION_FUNCTIONS.keys()),
-        })
+        if "status" in self.task_dict:
+            return self.task_dict["status"]
+        else:
+            return "no status to report"
 
     def pause_pse(self):
-        if self.gpo is not None:
-            self.gpo._paused = True
+        if self.task_dict:
             self.task_dict['paused'] = True
+        if self.p is not None:
+            self.p.join()
+            # keep the gpo alive
+            # self.gpo = None
+            self.p = None
         return "PSE paused"
 
     def resume_pse(self):
-        self.check_post()
-        if self.task_dict.get('paused') and self.gpo is not None:
-            self.gpo._paused = False
+        data = self.check_post()
+        if self.task_dict['paused']:
             self.task_dict['paused'] = False
+            if not self.task_dict['cancelled']:
+                # call start PSE function as functionally a restart from Pause is only different in that the hardware
+                # is not being reinitialized, which will be decided based on inside gp.py the 'paused' flag in the
+                # task_dict
+                self.pse_go(data, from_pause=True)
             return "PSE resumed"
-        return "PSE was not paused."
+        else:
+            return "PSE was not paused."
 
     def run(self, port=None):
         if port is None:
-            port = DEFAULT_PORT
+            with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
+                # Bind to a free port provided by the host.
+                s.bind(('', 0))
+                port = s.getsockname()[1]
         self.port = port
         print(f"Starting Phase Space Explorer Flask server on port {self.port}")
         self.app.run(port=self.port)
@@ -87,70 +92,66 @@ class GpServerBase:
         return self.pse_go(data, from_pause=False)
 
     def pse_go(self, data, from_pause=False):
-        data.pop('client', None)
+        if 'client' in data:
+            if data['client'] == 'Test Ackley Function':
+                # TODO: holdout from client support via this field. Remove in future iterations. Now the recommended
+                #   way is subclassing
+                pass
+            del data['client']
 
         if from_pause:
-            if self.gpo is not None:
-                self.gpo._paused = False
-                self.task_dict['paused'] = False
-            return "PSE resumed"
+            # just reinitialize the object with updated arguments, keep inits from children untouched
+            GpObject.__init__(self.gpo, **data)
+        else:
+            self.gpo = GpObject(**data)
 
-        return self._start_service(data)
+        self.task_dict["progress"] = "0%"
+        self.p = Thread(target=self.gpo.run, args=(self.task_dict, from_pause))
+        self.p.start()
 
-    def _start_service(self, data):
+        return "PSE started"
+
+    def start_Gp_thread(self, data, from_pause=False, gpobject=None):
         try:
-            service = PSEPointService(**data)
-            service.initialize()
+            if from_pause:
+                # just reinitialize the object with updated arguments, keep inits from children untouched
+                GpObject.__init__(self.gpo, **data)
+            else:
+                self.gpo = gpobject(**data)
         except ValueError as e:
             self.task_dict['cancelled'] = True
             self.task_dict['progress'] = '100%'
             return str(e)
 
-        self.gpo = service
-        self.task_dict['progress'] = '0%'
-        self.task_dict['cancelled'] = False
-        self.task_dict['paused'] = False
-        self._on_service_started(service)
+        self.task_dict["progress"] = "0%"
+        self.p = Thread(target=self.gpo.run, args=(self.task_dict, from_pause))
+        self.p.start()
+
         return "PSE started"
 
     def stop_pse(self):
-        if self.task_dict.get('cancelled', True):
+        if self.task_dict['cancelled']:
             return "PSE was already stopped."
-        self.task_dict['cancelled'] = True
-        self._on_service_stopped()
-        if self.gpo is not None:
-            self.gpo.gp_hardware_shutdown()
+        self.task_dict["cancelled"] = True
+        if self.p is not None:
+            self.p.join()
             self.gpo = None
+            self.p = None
+        else:
+            # PSE not cancelled, but process not alive -> gp is in pause
+            # shut down hardware
+            if self.gpo is not None:
+                self.gpo.gp_hardware_shutdown()
+                self.gpo = None
         return "PSE stopped"
 
 
-class BrokerGpServer(GpServerBase):
-    def __init__(self):
-        self._broker = PSEBrokerWorker()
-        self._broker._on_service_changed = self._sync_gpo
-        self._broker.start()
-        super().__init__()
-
-    def _sync_gpo(self, service):
-        """Called by PSEBrokerWorker when a service is configured or cleared via broker."""
-        self.gpo = service
-        if service is not None:
-            self.task_dict.update({'cancelled': False, 'progress': '0%', 'paused': False})
-        else:
-            self.task_dict['cancelled'] = True
-
-    def _on_service_started(self, service):
-        self._broker.set_service(service)
-
-    def _on_service_stopped(self):
-        self._broker.set_service(None)
-
-
-# Backward-compatible alias
-GpServer = BrokerGpServer
-
-
 if __name__ == "__main__":
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else None
-    BrokerGpServer().run(port)
+    if len(sys.argv) < 2:
+        print("Usage: python gp_server.py <storage_directory>")
+        sys.exit(1)
+
+    port = sys.argv[1]
+    gp_server = GpServer()
+    gp_server.run(port)
     _ = input("Press enter to exit...")

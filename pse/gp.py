@@ -293,7 +293,7 @@ class Gp:
                 axis = [row.lower_opt + i * row.step_opt for i in range(steps)]
             self.axes.append(axis)
 
-        # result queue for communicating with the measurment processes
+        # result queue for communicating with the measurement processes
         self.measurement_results_queue = Queue()
         self.measurement_inprogress = []
 

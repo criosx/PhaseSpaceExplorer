@@ -3,12 +3,12 @@ import sys
 import threading
 
 from pse.gp import Gp
-from pse.gp_server import GpServerBase
+from pse.gp_server import GpServer
 
 logger = logging.getLogger(__name__)
 
 
-class StandaloneGpServer(GpServerBase):
+class StandaloneGpServer(GpServer):
     def __init__(self):
         self._opt_thread = None
         super().__init__()

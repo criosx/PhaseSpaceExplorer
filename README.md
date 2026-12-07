@@ -117,6 +117,12 @@ campaign — it waits for a `configure` command from Protocol Studio.
 
 ## Getting Started
 
+Install the core GP engine and Flask server with `pip install .`. To also install
+the ROADMAP broker dependencies, use `pip install '.[roadmap]'` (or
+`pip install 'pse[roadmap]'` when installing a published distribution).
+The Streamlit GUI and legacy liquid-handler integration require their separate
+application dependencies.
+
 ```bash
 # PSE starts automatically when Protocol Studio launches a campaign.
 # To start the Flask GP server manually:
