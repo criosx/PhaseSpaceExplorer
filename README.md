@@ -1,141 +1,148 @@
-# PhaseSpaceExplorer — Bayesian Optimization Engine
+# PhaseSpaceExplorer
 
-PhaseSpaceExplorer (PSE) is a Gaussian Process (gpCAM) optimization engine that
-adaptively selects the next experiment parameters to maximize information gain. It acts as
-a **passive point-generation service**: Protocol Studio drives the campaign loop and
-requests points from PSE on demand; PSE does not drive the loop itself.
+PhaseSpaceExplorer (PSE) provides Gaussian process optimization through gpCAM and
+regular-grid exploration. The core package can run its own measurement loop,
+serve requests over HTTP, or be extended for an application's measurement hardware.
+RabbitMQ and ROADMAP are optional integrations.
 
-PSE builds a feasible parameter space from linear constraints, trains a GP model on
-incoming trial results, and suggests the next measurement point when asked.
+## Package structure
 
----
-
-## Role in the System
-
-PSE is a **Tier 1 service** on `exchange.protocol`. It is purely computational — it has
-no knowledge of channels, device methods, or physical hardware.
-
-```
-Protocol Studio (campaign coordinator)
-    │ command.pse.configure       → PSE initialises GP; publishes pse.ready
-    │ command.pse.request_point   → PSE publishes pse.point_suggested
-    │ command.pse.submit_result   → PSE updates GP model
-    │ command.pse.stop_campaign   → PSE finalises, deregisters
-    ▼
-PhaseSpaceExplorer (PSEPointService)
-    │ pse.ready
-    │ pse.point_suggested
-    │ pse.exploration.*  (telemetry)
-    ▼
-exchange.protocol
-```
-
-Protocol Studio reads `pse.point_suggested`, dispatches a trial, collects the result, and
-sends it back via `command.pse.submit_result`. PSE never publishes a trial command
-directly; it only responds to requests.
-
----
-
-## Optimization Loop Rules
-
-**Passive model.** PSE responds to `request_point` commands; it does not initiate trials.
-The campaign coordinator in Protocol Studio owns the loop, channel allocation, and
-concurrency. PSE is unaware of how many channels are active.
-
-**Control measurement cycling.** Every `control_cycle` results per channel (default 4), a
-new buffer baseline is collected and stored. All subsequent QCMD results for that channel
-are normalized against the most recent control. This state is persisted to disk in
-`results.json` and must survive restarts — `resume=True` rehydrates it on init.
-
-**GP state is serialized to disk.** Hyperparameters, training dataset, and iteration count
-are written to `storage_path/` after each update. On restart the GP rehydrates this state.
-The broker `notify_in_flight` command re-populates in-flight trials so PSE does not
-double-count results that arrive after a restart.
-
-**Feasible parameter space.** If the configured Protocol has linear constraints (e.g.,
-"sum of composition fractions ≤ 1"), PSE builds the feasible discrete grid using
-union-find + group coarsening before the campaign starts. Both `gp_discrete_points`
-(candidate points) and `gp_evaluation_points` (prediction grid) are restricted to the
-feasible set. `feasible_point_count` is reported in `pse.ready` and shown in the
-Protocol Studio GUI.
-
-**Large data stays on disk.** GP model state, full results JSON, and posterior plots live
-in `storage_path/`. The broker carries only scalar summaries per point — never model
-binaries or raw QCMD arrays.
-
----
-
-## Broker Interface
-
-PSE binds a durable queue to `command.pse.#` on `exchange.protocol`.
-
-### Subscribes to
-| Command verb | Payload | Action |
-|---|---|---|
-| `configure` | `{campaign_id, exp_par, constraints, downsample_seed}` | Initialise `PSEPointService`; build feasible space; publish `pse.ready` |
-| `request_point` | `{campaign_id, channel}` | Select next GP point; publish `pse.point_suggested` |
-| `submit_result` | `{trial_id, result, channel}` | Update GP model with completed trial result |
-| `cancel_trial` | `{trial_id}` | Discard in-flight trial; no model update |
-| `notify_in_flight` | `{trials: [...]}` | Re-populate in-flight list after PSE restart |
-| `stop_campaign` | `{campaign_id}` | Finalise campaign; deregister service |
-| `announce_request` | `{}` | Re-publish `pse.ready` (used by PS after reconnect) |
-
-All commands use `command_key("pse", verb)` → `command.pse.<verb>`.
-
-### Publishes
-| Routing key | When | Payload |
-|---|---|---|
-| `pse.ready` | After `configure` completes, and on `announce_request` | `{has_service: true, feasible_point_count: N, campaign_id: ...}` |
-| `pse.point_suggested` | After `request_point` | `{trial_id, parameters, campaign_id, channel}` |
-| `pse.exploration.started` | Campaign begins | `{campaign_id}` |
-| `pse.exploration.point_dispatched` | Point sent for evaluation | `{campaign_id, trial_id, parameters}` |
-| `pse.exploration.point_completed` | Result incorporated | `{campaign_id, trial_id, result}` |
-| `pse.exploration.model_updated` | GP retrained | `{campaign_id, iteration}` |
-| `pse.exploration.completed` | All iterations done | `{campaign_id}` |
-| `pse.exploration.paused/resumed/stopped` | Operator control | `{campaign_id}` |
-
----
-
-## GP Server
-
-PSE runs as a Flask server (`GpServer`) that Protocol Studio starts automatically at
-campaign launch. The server manages the GP lifecycle and exposes a `PSEPointService` that
-handles broker commands.
-
-The Flask server is started by the Streamlit autocontrol GUI. PSE does not start its own
-campaign — it waits for a `configure` command from Protocol Studio.
-
-**GP state files** (in `storage_path/`):
-
-| File | Contents |
+| Module | Purpose |
 |---|---|
-| `results.json` | All iteration parameters, results, controls per channel |
-| `gp_state.pkl` | Serialised gpCAM hyperparameters and training data |
-| `plots/` | Posterior contour and 1D optimum plots (PNG/PDF) |
+| `pse.gp` | Core `Gp` optimizer, measurement loop, persistence, and plots |
+| `pse.gp_server` | Core Flask `GpServer`; runs `Gp.run()` in a background thread |
+| `pse.configuration`, `pse.streamlit_components` | GUI support; requires ROADMAP DataManager |
+| `GUI/` | Streamlit application; launches the core Flask server |
+| `pse.roadmap.broker_worker` | Passive `PSEPointService` and RabbitMQ worker for Protocol Studio |
+| `pse.roadmap.gp_server` | `BrokerGpServer`; exposes the passive service over HTTP and starts its broker worker |
+| `pse.roadmap.roadmap` | Legacy `ROADMAP_Gp`; directly drives liquid-handler/QCMD measurements |
 
----
+See [ROADMAP integrations](pse/roadmap/README.md) for broker commands, passive
+pause/resume behavior, and the legacy hardware integration.
 
-## Getting Started
+## Installation
 
-Install the core GP engine and Flask server with `pip install .`. To also install
-the ROADMAP broker dependencies, use `pip install '.[roadmap]'` (or
-`pip install 'pse[roadmap]'` when installing a published distribution).
-The Streamlit GUI and legacy liquid-handler integration require their separate
-application dependencies.
+From a checkout, install the core package into the Python environment used by your
+application or IDE:
 
 ```bash
-# PSE starts automatically when Protocol Studio launches a campaign.
-# To start the Flask GP server manually:
-python -m pse.gp_server
+python -m pip install -e .
 ```
 
-PSE requires RabbitMQ to be running. The `PSEPointService` is only active while a
-campaign is configured — between campaigns the server is idle.
+This installs Flask, gpCAM, Matplotlib, NumPy, pandas, and SciPy. For the optional
+ROADMAP broker integration:
 
-### Environment Variables
+```bash
+python -m pip install -e '.[roadmap]'
+```
 
-| Variable | Default | Purpose |
+The extra adds `aio-pika` and `roadmap-broker-client`. The latter must be available
+from your configured package source or installed from your ROADMAP checkout.
+The core installation does not require these broker packages or RabbitMQ.
+
+For the Streamlit GUI, also install `requirements.txt` and the separate
+`roadmap_datamanager` package from its project:
+
+```bash
+python -m pip install -r requirements.txt
+python -m streamlit run GUI/main.py
+```
+
+The GUI's DataManager integration may require additional dependencies from that
+project. The legacy hardware integration separately requires `lh_manager` and
+its configured services; these are not installed by the broker extra.
+
+## Core Python API
+
+The base `Gp` class uses simulated Ackley measurements, with delays to simulate
+hardware. A minimal exploration is:
+
+```python
+from pse.gp import Gp
+
+parameters = [{
+    "name": "x", "type": "parameter", "value": 0.0,
+    "lower_opt": 0.0, "upper_opt": 1.0, "step_opt": 0.1,
+    "optimize": True,
+}]
+
+gp = Gp(
+    exp_par=parameters,
+    storage_path="pse_run",
+    optimizer="gpcam",  # use "grid" for grid search
+    gpcam_init_dataset_size=3,
+    gpcam_iterations=6,
+    resume=False,
+)
+gp.run()
+```
+
+`exp_par` accepts a pandas DataFrame or data convertible to one. At least one
+parameter must have `optimize=True`. Pass `resume=True` to load saved measurements
+from the same storage directory and rebuild the optimizer.
+
+For application-specific measurements, subclass `Gp` and implement
+`do_measurement()`, `gp_hardware_intitialzation()` (the existing API spelling),
+and `gp_hardware_shutdown()`. A measurement implementation must put its completed
+entry, including `value` and `variance`, on the supplied results queue. A server
+subclass can select that GP class by overriding `pse_go()` and calling
+`start_gp_thread(data, from_pause=from_pause, gpobject=YourGpClass)`.
+
+## Core HTTP server
+
+Start the core server with an explicit port:
+
+```bash
+python -m pse.gp_server 5025
+```
+
+For programmatic startup, `GpServer().run(port=5025)` uses a specified port;
+`GpServer().run()` selects an available port and prints it. Starting the server
+does not start an exploration. Send a JSON configuration to `/start_pse` or use
+the GUI. Request bodies contain the same arguments as `Gp(...)` above.
+
+| Method | Endpoint | Behavior |
 |---|---|---|
-| `AMQP_URL` | `amqp://roadbot:roadbot_dev@localhost/` | RabbitMQ connection |
-| `PSE_PORT` | `5050` | Flask GP server port |
-| `PSE_STORAGE_PATH` | — | Root directory for GP state files and results |
+| GET | `/` | Server health text |
+| GET | `/get_status` | Plain-text optimization status |
+| POST | `/start_pse` | Start an exploration with GP constructor arguments |
+| GET | `/pause_pse` | Pause the loop, wait for its worker, and retain initialized hardware |
+| POST | `/resume_pse` | Reinitialize GP configuration on the retained object and restart its loop; send GP constructor arguments |
+| GET | `/stop_pse` | Stop the loop and shut down hardware |
+
+A paused exploration must be resumed or stopped before starting another one.
+The legacy `client` field is ignored by the core server; it does not select
+ROADMAP hardware. Use a server subclass for that purpose.
+
+## Saved data
+
+Paths below are relative to the configured `storage_path` (the working directory
+if omitted).
+
+| Path | Contents |
+|---|---|
+| `results/gpCAMstream.pkl`, `results/gpCAMstream.json` | GP measurements and recorded per-iteration metadata |
+| `results/pse_grid_results.pkl`, `results/pse_grid_variances.pkl`, `results/pse_grid_iterations.pkl` | Grid results, variances, and repeat counts |
+| `results/pse_grid_results.json` | JSON grid results, axes, and parameter names |
+| `results/current_iterations.pkl` | In-progress measurements; broker mode records trial IDs |
+| `evaluation_points.json` | Explicitly supplied discrete candidate points, when saved by the optimizer |
+| `plots/` | Generated prediction and result plots |
+
+Resume loads measurements from disk and initializes a new GP optimizer. The
+package does not write a `gp_state.pkl` snapshot of a live optimizer. Legacy
+ROADMAP hardware measurements additionally write `results/results.json` with raw
+measurements and controls.
+
+## Tests
+
+Run the suite from the repository root in an environment with the core installed:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Tests use the standard-library runner. AMQP transports and liquid-handler imports
+are mocked, so RabbitMQ, `roadmap-broker-client`, and `lh_manager` are not required.
+The suite covers core server lifecycle, broker dispatch and service behavior,
+ROADMAP pause/resume, and acquisition functions against the installed gpCAM API.
+Live broker and hardware integration must be checked in their deployment environments.

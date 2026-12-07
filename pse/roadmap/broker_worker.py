@@ -989,6 +989,8 @@ class PSEBrokerWorker:
             logger.warning("request_point received but no PSE service is running.")
             return
         if service._paused:
+            # ROADMAP pause gates new requests; it does not cancel a suggestion
+            # already being computed or an experiment managed by Protocol Studio.
             logger.info("request_point received but PSE is paused — ignoring.")
             return
 
@@ -1008,6 +1010,8 @@ class PSEBrokerWorker:
         })
 
     async def _handle_submit_result(self, payload: dict) -> None:
+        # ROADMAP: accept outstanding results even while point generation is
+        # paused, so completed experiments are saved and incorporated into the GP.
         # Full-dataset rebuild path: PS sends {"full_dataset": true, "data_points": [...]}
         # to replace the entire training set (e.g. after excluding a bad trial).
         if payload.get("full_dataset"):

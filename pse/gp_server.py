@@ -54,8 +54,11 @@ class GpServer:
             return "no status to report"
 
     def pause_pse(self):
-        if self.task_dict:
-            self.task_dict['paused'] = True
+        # Pausing an idle/canceled server must not leave a flag that prevents
+        # the next fresh run from performing any optimization.
+        if self.gpo is None or self.task_dict['cancelled']:
+            return "PSE was not running."
+        self.task_dict['paused'] = True
         if self.p is not None:
             self.p.join()
             # keep the gpo alive
@@ -70,9 +73,9 @@ class GpServer:
             if not self.task_dict['cancelled']:
                 # call start PSE function as functionally a restart from Pause is only different in that the hardware
                 # is not being reinitialized, which will be decided based on inside gp.py the 'paused' flag in the
-                # task_dict
-                self.pse_go(data, from_pause=True)
-            return "PSE resumed"
+                # task_dict. Preserve initialization errors returned by the shared thread helper.
+                return self.pse_go(data, from_pause=True)
+            return "PSE was canceled"
         else:
             return "PSE was not paused."
 
@@ -88,6 +91,10 @@ class GpServer:
 
     def start_pse(self):
         data = self.check_post()
+        if self.gpo is not None and self.task_dict['paused']:
+            abort(400, description='PSE is paused. Resume or stop it before starting a new optimization.')
+        # Fresh runs must not inherit pause state from an idle or stopped run.
+        self.task_dict['paused'] = False
         self.task_dict['cancelled'] = False
         return self.pse_go(data, from_pause=False)
 
@@ -98,20 +105,9 @@ class GpServer:
                 #   way is subclassing
                 pass
             del data['client']
+        return self.start_gp_thread(data, from_pause=from_pause, gpobject=GpObject)
 
-        if from_pause:
-            # just reinitialize the object with updated arguments, keep inits from children untouched
-            GpObject.__init__(self.gpo, **data)
-        else:
-            self.gpo = GpObject(**data)
-
-        self.task_dict["progress"] = "0%"
-        self.p = Thread(target=self.gpo.run, args=(self.task_dict, from_pause))
-        self.p.start()
-
-        return "PSE started"
-
-    def start_Gp_thread(self, data, from_pause=False, gpobject=None):
+    def start_gp_thread(self, data, from_pause=False, gpobject=None):
         try:
             if from_pause:
                 # just reinitialize the object with updated arguments, keep inits from children untouched
@@ -148,10 +144,10 @@ class GpServer:
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Usage: python gp_server.py <storage_directory>")
+        print("Usage: python -m pse.gp_server <port>")
         sys.exit(1)
 
-    port = sys.argv[1]
+    port = int(sys.argv[1])
     gp_server = GpServer()
     gp_server.run(port)
     _ = input("Press enter to exit...")

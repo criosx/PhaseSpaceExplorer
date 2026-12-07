@@ -1,4 +1,4 @@
-"""Unit tests for PSE broker_worker.py — Phase 2 Step C.
+"""Unit tests for pse.roadmap.broker_worker.
 
 No RabbitMQ required.  PSEBrokerWorker's async loop is never started.
 PSEPointService GP internals (GPOptimizer, gpCAMstream, exp_par) are mocked
@@ -11,19 +11,23 @@ Tests:
                           _handle_submit_result, _handle_cancel_trial,
                           _handle_notify_in_flight), set_service guard,
                           paused flag, emit shape
-  _filter_discrete_points — placeholder returns all points and logs warning
+  _filter_discrete_points — legacy path preserves supplied points
 """
 
-import asyncio
 import threading
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+import unittest
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pandas as pd
-import pytest
 
-from pse.broker_worker import PSEBrokerWorker, PSEPointService
+from roadmap_test_support import load_broker_worker
+
+# Exercise the moved module's real service and dispatch code. Only optional AMQP
+# transports are mocked, so this suite also runs with a core-only installation.
+broker_worker = load_broker_worker()
+PSEBrokerWorker = broker_worker.PSEBrokerWorker
+PSEPointService = broker_worker.PSEPointService
 
 
 # ---------------------------------------------------------------------------
@@ -57,7 +61,9 @@ def make_service() -> PSEPointService:
     service.acq_func = MagicMock()
     service.gp_discrete_points = [[0.1, 0.0], [0.2, 0.1], [0.3, 0.2]]
     service.signal_estimate = 1.0
-    service.gpcam_init_dataset_size = 5
+    # This fixture represents a trained GP. Keep it past the random initial
+    # sampling phase so ask()/phantom-tell tests exercise their intended path.
+    service.gpcam_init_dataset_size = 2
     service.train_global_every = 10
     service.gpcam_iterations = 100
 
@@ -76,7 +82,9 @@ def make_service() -> PSEPointService:
     ae.posterior_mean.return_value = {"m(x)": np.array([0.5])}
     ae.posterior_covariance.return_value = {"v(x)": np.array([0.01])}
     ae.tell = MagicMock()
+    ae.get_hyperparameters.return_value = np.array([1.0, 0.1, 0.1])
     service.my_ae = ae
+    service.mutual_information_gpcam = 0.0
 
     # Mock gpCAMstream as an append-able list-like
     service.gpCAMstream = MagicMock()
@@ -93,7 +101,7 @@ def make_service() -> PSEPointService:
 # PSEPointService — request_point
 # ---------------------------------------------------------------------------
 
-class TestRequestPoint:
+class TestRequestPoint(unittest.TestCase):
 
     def test_returns_trial_id_and_params(self):
         service = make_service()
@@ -130,7 +138,7 @@ class TestRequestPoint:
     def test_raises_if_not_initialized(self):
         service = make_service()
         service.my_ae = None  # simulate uninitialized
-        with pytest.raises(RuntimeError, match="initialize"):
+        with self.assertRaisesRegex(RuntimeError, "initialize"):
             service.request_point()
 
 
@@ -138,7 +146,7 @@ class TestRequestPoint:
 # PSEPointService — submit_result
 # ---------------------------------------------------------------------------
 
-class TestSubmitResult:
+class TestSubmitResult(unittest.TestCase):
 
     def test_removes_from_in_flight(self):
         service = make_service()
@@ -157,10 +165,9 @@ class TestSubmitResult:
         trial_id, _, _ctx = service.request_point()
         service.submit_result(trial_id, 1.0, None)
         # signal_estimate is 1.0 → default variance is 1e-6
-        _, call_kwargs = service.gpCAMstream.loc.__setitem__.call_args
         # variance field in the row
         row = service.gpCAMstream.loc.__setitem__.call_args[0][1]
-        assert row["variance"] == pytest.approx(1e-6)
+        self.assertAlmostEqual(row["variance"], 1e-6)
 
     def test_ignores_unknown_trial_id(self):
         service = make_service()
@@ -178,7 +185,7 @@ class TestSubmitResult:
 # PSEPointService — cancel_trial
 # ---------------------------------------------------------------------------
 
-class TestCancelTrial:
+class TestCancelTrial(unittest.TestCase):
 
     def test_removes_from_in_flight(self):
         service = make_service()
@@ -204,7 +211,7 @@ class TestCancelTrial:
 # PSEPointService — notify_in_flight
 # ---------------------------------------------------------------------------
 
-class TestNotifyInFlight:
+class TestNotifyInFlight(unittest.TestCase):
 
     def test_repopulates_in_flight(self):
         service = make_service()
@@ -224,10 +231,10 @@ class TestNotifyInFlight:
 
 
 # ---------------------------------------------------------------------------
-# _filter_discrete_points placeholder
+# _filter_discrete_points legacy path
 # ---------------------------------------------------------------------------
 
-class TestFilterDiscretePoints:
+class TestFilterDiscretePoints(unittest.TestCase):
 
     def test_returns_all_points_unchanged(self):
         service = make_service()
@@ -235,20 +242,13 @@ class TestFilterDiscretePoints:
         result = service._filter_discrete_points()
         assert result == original
 
-    def test_logs_warning(self):
-        service = make_service()
-        with patch("pse.broker_worker.logger") as mock_logger:
-            service._filter_discrete_points()
-            mock_logger.warning.assert_called_once()
-
-
 # ---------------------------------------------------------------------------
 # PSEBrokerWorker — command dispatch (no async loop, no RabbitMQ)
 # ---------------------------------------------------------------------------
 
 def make_broker_worker_with_service(paused=False):
     """Return (worker, mock_service) with the loop NOT started."""
-    worker = PSEBrokerWorker.__new__(PSEBrokerWorker)
+    worker = PSEBrokerWorker()
     worker._loop = None
     worker._exchange = MagicMock()
     worker._thread = None
@@ -268,24 +268,20 @@ def make_broker_worker_with_service(paused=False):
     return worker, service
 
 
-class TestPSEBrokerWorkerDispatch:
+class TestPSEBrokerWorkerDispatch(unittest.IsolatedAsyncioTestCase):
 
-    @pytest.mark.asyncio
     async def test_request_point_calls_service(self):
         worker, service = make_broker_worker_with_service()
         await worker._handle_request_point({"campaign_id": "c1", "channel": 0})
         service.request_point.assert_called_once()
 
-    @pytest.mark.asyncio
     async def test_request_point_emits_point_suggested(self):
-        from roadmap_broker_client.topics import PSE_POINT_SUGGESTED
         worker, service = make_broker_worker_with_service()
         await worker._handle_request_point({"campaign_id": "c1", "channel": 2})
         worker._emit.assert_awaited_once()
         rk = worker._emit.call_args[0][0]
-        assert rk == PSE_POINT_SUGGESTED
+        assert rk == broker_worker.PSE_POINT_SUGGESTED
 
-    @pytest.mark.asyncio
     async def test_request_point_echoes_caller_context(self):
         worker, service = make_broker_worker_with_service()
         await worker._handle_request_point({"campaign_id": "c1", "channel": 2})
@@ -293,21 +289,18 @@ class TestPSEBrokerWorkerDispatch:
         assert payload.get("campaign_id") == "c1"
         assert payload.get("channel") == 2
 
-    @pytest.mark.asyncio
     async def test_request_point_skipped_when_paused(self):
         worker, service = make_broker_worker_with_service(paused=True)
         await worker._handle_request_point({})
         service.request_point.assert_not_called()
         worker._emit.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_request_point_skipped_when_no_service(self):
         worker, _ = make_broker_worker_with_service()
         worker._service = None
         await worker._handle_request_point({})
         worker._emit.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_submit_result_calls_service(self):
         worker, service = make_broker_worker_with_service()
         await worker._handle_submit_result({
@@ -315,25 +308,21 @@ class TestPSEBrokerWorkerDispatch:
         })
         service.submit_result.assert_called_once_with("t1", -5.0, 0.1)
 
-    @pytest.mark.asyncio
     async def test_submit_result_rejects_missing_fields(self):
         worker, service = make_broker_worker_with_service()
         await worker._handle_submit_result({"trial_id": "t1"})  # no value
         service.submit_result.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_cancel_trial_calls_service(self):
         worker, service = make_broker_worker_with_service()
         await worker._handle_cancel_trial({"trial_id": "t2"})
         service.cancel_trial.assert_called_once_with("t2")
 
-    @pytest.mark.asyncio
     async def test_cancel_trial_ignores_missing_id(self):
         worker, service = make_broker_worker_with_service()
         await worker._handle_cancel_trial({})
         service.cancel_trial.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_notify_in_flight_calls_service(self):
         worker, service = make_broker_worker_with_service()
         await worker._handle_notify_in_flight({
@@ -341,7 +330,6 @@ class TestPSEBrokerWorkerDispatch:
         })
         service.notify_in_flight.assert_called_once_with("t3", {"DOPC": 0.2})
 
-    @pytest.mark.asyncio
     async def test_notify_in_flight_ignores_empty_params(self):
         worker, service = make_broker_worker_with_service()
         await worker._handle_notify_in_flight({"trial_id": "t3", "parameters": {}})
@@ -352,10 +340,10 @@ class TestPSEBrokerWorkerDispatch:
 # PSEBrokerWorker — set_service
 # ---------------------------------------------------------------------------
 
-class TestSetService:
+class TestSetService(unittest.TestCase):
 
     def test_set_service_registers_service(self):
-        worker = PSEBrokerWorker.__new__(PSEBrokerWorker)
+        worker = PSEBrokerWorker()
         worker._lock = threading.Lock()
         worker._service = None
         worker._ready = threading.Event()
@@ -368,7 +356,7 @@ class TestSetService:
             assert worker._service is mock_service
 
     def test_set_service_none_clears_service(self):
-        worker = PSEBrokerWorker.__new__(PSEBrokerWorker)
+        worker = PSEBrokerWorker()
         worker._lock = threading.Lock()
         worker._service = MagicMock()
         worker._ready = threading.Event()

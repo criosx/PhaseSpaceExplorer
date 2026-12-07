@@ -40,20 +40,15 @@ from lh_manager.liquid_handler.samplelist import Sample, MethodList
 MANAGER_ADDRESS = 'http://localhost:5001'
 
 def acq_variance_target(x: np.ndarray, gpoptimizer: GPOptimizer):
-
-    #print(x, x.shape)
-    #print(gpoptimizer.posterior_covariance(x, variance_only=True)['v(x)'], gpoptimizer.posterior_mean(x)['f(x)'])
+    # gpCAM returns the posterior mean under "m(x)", matching the core and
+    # broker implementations. The old "f(x)" key raises KeyError in gpCAM 8.
     tolerance = 5
-    retval = np.array(gpoptimizer.posterior_covariance(x, variance_only=True)['v(x)']) / ((np.array(gpoptimizer.posterior_mean(x)['f(x)']) + 25) ** 2 + tolerance ** 2)
-    #print(retval)
+    retval = np.array(gpoptimizer.posterior_covariance(x, variance_only=True)['v(x)']) / ((np.array(gpoptimizer.posterior_mean(x)['m(x)']) + 25) ** 2 + tolerance ** 2)
     return retval
 
 def acq_variance_target_add(x: np.ndarray, gpoptimizer: GPOptimizer):
-
-    #print(x, x.shape)
-    #print(gpoptimizer.posterior_covariance(x, variance_only=True)['v(x)'], gpoptimizer.posterior_mean(x)['f(x)'])
-    retval = 3 * np.array(gpoptimizer.posterior_covariance(x, variance_only=True)['v(x)']) + 1.0 / (np.array(gpoptimizer.posterior_mean(x)['f(x)']) + 25) ** 2
-    #print(retval)
+    # Use the same posterior-mean key as acq_variance_target above.
+    retval = 3 * np.array(gpoptimizer.posterior_covariance(x, variance_only=True)['v(x)']) + 1.0 / (np.array(gpoptimizer.posterior_mean(x)['m(x)']) + 25) ** 2
     return retval
 
 def collect_data_sleep(manager: ManagerClient,

@@ -23,6 +23,7 @@ class BrokerGpServer(GpServer):
         self.gpo = service
         if service is not None:
             self.task_dict.update({'cancelled': False, 'progress': '0%', 'paused': False})
+            self._set_paused(getattr(service, '_paused', False))
         else:
             self.task_dict['cancelled'] = True
 
@@ -49,32 +50,50 @@ class BrokerGpServer(GpServer):
         return "PSE started"
 
     def check_post(self):
+        # ROADMAP: validation is shared by start and resume. An existing service
+        # is required for resume, so service eligibility must be checked separately.
         if request.method != 'POST':
             abort(400, description='Request method is not POST.')
         data = request.get_json()
         if data is None or not isinstance(data, dict):
             abort(400, description='No valid data received.')
+        return data
+
+    def start_pse(self):
+        data = self.check_post()
+        # ROADMAP: reject replacement of a running OR paused service only on start.
         if self.gpo is not None and not self.task_dict.get('cancelled', True):
             abort(400, description='Another PSE optimization is already running.')
-        return data
+        return self.pse_go(data, from_pause=False)
 
     def get_info(self):
         return jsonify({
             "has_service": self.gpo is not None,
-            "status": self.gpo.task_dict.get('status', 'running') if self.gpo else "idle",
+            "status": self.get_status(),
             "storage_path": str(self.gpo.spath) if self.gpo else None,
             "acquisition_functions": list(ACQUISITION_FUNCTIONS.keys()),
         })
 
     def get_status(self):
         if self.gpo is not None:
+            # ROADMAP: report pause independently of training status, which can
+            # change as results from already dispatched trials are incorporated.
+            if self.gpo._paused:
+                return "paused"
             return self.gpo.task_dict.get('status', 'running')
         return "idle"
 
+    def _set_paused(self, paused):
+        # ROADMAP is a passive point service: this gates new broker requests,
+        # without restarting Gp.run(), reinitializing hardware, or discarding data.
+        # Keep both dictionaries consistent; results may still arrive while paused.
+        self.gpo._paused = paused
+        self.gpo.task_dict['paused'] = paused
+        self.task_dict['paused'] = paused
+
     def pause_pse(self):
         if self.gpo is not None:
-            self.gpo._paused = True
-            self.task_dict['paused'] = True
+            self._set_paused(True)
         return "PSE paused"
 
     def pse_go(self, data, from_pause=False):
@@ -82,17 +101,15 @@ class BrokerGpServer(GpServer):
 
         if from_pause:
             if self.gpo is not None:
-                self.gpo._paused = False
-                self.task_dict['paused'] = False
+                self._set_paused(False)
             return "PSE resumed"
 
         return self._start_service(data)
 
     def resume_pse(self):
         self.check_post()
-        if self.task_dict.get('paused') and self.gpo is not None:
-            self.gpo._paused = False
-            self.task_dict['paused'] = False
+        if self.gpo is not None and self.gpo._paused:
+            self._set_paused(False)
             return "PSE resumed"
         return "PSE was not paused."
 
