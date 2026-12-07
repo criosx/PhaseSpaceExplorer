@@ -3,7 +3,6 @@ from os import path, mkdir
 import json
 import math
 import matplotlib
-matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from threading import Thread
 from queue import Queue
@@ -15,6 +14,7 @@ import pandas as pd
 from scipy.interpolate import NearestNDInterpolator
 import time
 
+matplotlib.use('Agg')
 
 def nice_interval(start=0, stop=1, step=None, numsteps=10):
     """
@@ -204,10 +204,11 @@ class Gp:
         :param gp_discrete_points: (ndarray or list) of shape V x D, where D is the length of the input vector that
                                    defines the grid of possible measurement points. If gp_discrete points is provided,
                                    there still needs to be an exp_par dataframe for plotting and naming.
-                                   (string) If a string is provided, this is interpreted as a filenam of a JSON
+                                   (string or PathLike) A filename of a packed JSON
                                    file that contains the discrete points, if the string value is 'default file', the
                                    default filename /evaluation_points.json is used.
                                    (None) Discrete points are not used.
+                                   Discrete points must be a nonempty finite numeric V x D array.
         :param resume: (bool, default False) loads previous results from the storage path.
         :param signal_estimate: (float) estimated max signal (max - min) for gp hyperparameter setting
         """
@@ -315,23 +316,18 @@ class Gp:
             # use provided or load discrete evaluation points for the GPOptimizer
             # create them from bounds and stepsizes, if none were provided
             if gp_discrete_points is not None:
-                if isinstance(gp_discrete_points, str):
+                if isinstance(gp_discrete_points, (str, os.PathLike)):
                     if gp_discrete_points == 'default file':
                         gp_discrete_points = path.join(self.spath, 'evaluation_points.json')
                     self.gpcam_load_discrete_evaluation_points(gp_discrete_points)
                 else:
-                    self.gp_discrete_points = gp_discrete_points
+                    self._set_discrete_evaluation_points(gp_discrete_points)
                     # save discrete points for later reuse if not loaded from file
                     self.gpcam_save_discrete_evaluation_points()
-                self.gp_evaluation_points = self.gp_discrete_points
             else:
                 self.gp_discrete_points = None
                 grids = np.meshgrid(*self.axes, indexing='ij')
                 self.gp_evaluation_points = np.stack(grids, axis=-1).reshape(-1, len(self.axes))
-                # make this numpy array into a list of numpy arrays along axis 0
-                # This is mainly for GPOptimizer.ask(), which requires a list of 1d-numpy arrays for non-Eucledian
-                # inputs
-                # self.gp_discrete_points = [self.gp_discrete_points[i] for i in range(self.gp_discrete_points.shape[0])]
 
             self.hyper_bounds = None
 
@@ -485,11 +481,31 @@ class Gp:
             self.gpiteration = 0
         return
 
+    def _set_discrete_evaluation_points(self, points):
+        message = (
+            "gp_discrete_points must be a nonempty finite numeric array of shape "
+            f"(number of points, {len(self.exp_par)} optimized parameters)."
+        )
+        try:
+            points = np.array(points, dtype=float, copy=True)
+        except (TypeError, ValueError) as error:
+            raise ValueError(message) from error
+        if (points.ndim != 2 or points.shape[0] == 0
+                or points.shape[1] != len(self.exp_par) or not np.isfinite(points).all()):
+            raise ValueError(message)
+
+        # Prediction needs a V x D array for shape checks and indexed sampling.
+        # gpCAM ask() instead requires a list of 1-D arrays for discrete points;
+        # passing an ndarray there would mean continuous search bounds.
+        self.gp_evaluation_points = points
+        self.gp_discrete_points = [row for row in points]
+
     def gpcam_load_discrete_evaluation_points(self, filename):
         with open(filename, 'r') as file:
             packed = json.load(file)
-        self.gp_discrete_points = unpack(packed)
-        self.gp_discrete_points = [self.gp_discrete_points[i] for i in range(self.gp_discrete_points.shape[0])]
+        # Loading after construction must update both views, just like list or
+        # ndarray inputs, so predictions do not keep using an obsolete grid.
+        self._set_discrete_evaluation_points(unpack(packed))
 
     def gpcam_optimization_loop(self):
         """
@@ -726,10 +742,17 @@ class Gp:
         # self.prediction_gpcam = mean.reshape(self.steplist)
 
         # Variance is expensive to calculate above 2 dimensions and for many points. Use sparse samples
-        self.prediction_var_gpcam = self.my_ae.posterior_covariance(sparse_positions, variance_only=True,
-                                                                    add_noise=False)["v(x)"]
-        # scale back up to original prediction point density
-        self.prediction_var_gpcam = scale_up(sparse_positions, self.prediction_var_gpcam, prediction_positions)
+        sparse_variance = self.my_ae.posterior_covariance(sparse_positions, variance_only=True,
+                                                          add_noise=False)["v(x)"]
+        if sample_size == n:
+            # Every candidate was evaluated, so only undo the sampling order.
+            # Interpolation is unnecessary and fails for valid discrete spaces
+            # containing a single point or collinear points in several dimensions.
+            self.prediction_var_gpcam = np.empty_like(sparse_variance)
+            self.prediction_var_gpcam[idx] = sparse_variance
+        else:
+            # Scale back up only when variance points were actually downsampled.
+            self.prediction_var_gpcam = scale_up(sparse_positions, sparse_variance, prediction_positions)
         # self.prediction_var_gpcam = var.reshape(self.steplist)
 
         mutual_information = self.my_ae.gp_mutual_information(sparse_positions)['mutual information']
@@ -799,8 +822,10 @@ class Gp:
         def collect_measurement():
             result = self.measurement_results_queue.get()
             x = np.array([result['position']])
-            y = np.array([result['value']])
-            v = np.array([result['variance']])
+            # One measurement fills one scalar grid cell. NumPy 2 no longer
+            # implicitly converts one-element arrays when assigning to a scalar.
+            y = np.asarray(result['value']).item()
+            v = np.asarray(result['variance']).item()
             print('Colected measurement results x, y, v: {}, {}, {}'.format(x, y, v))
             print('\n')
 
@@ -815,7 +840,9 @@ class Gp:
             # remove the current task from the in-progress list
             self.measurement_inprogress = [item for item in self.measurement_inprogress
                                            if not np.array_equal(item[1], result['position'])]
-            progress = float(np.ravel_multi_index(itindex, self.steplist)) / float(np.prod(self.steplist))
+            # The result may arrive during the next traversal, before itindex
+            # exists there, or belong to a different concurrently measured cell.
+            progress = float(np.ravel_multi_index(tuple(indices), self.steplist)) / float(np.prod(self.steplist))
             self.task_dict['progress'] = '{:.2f}%'.format(progress * 100)
 
             self.results_io()

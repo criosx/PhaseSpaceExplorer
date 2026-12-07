@@ -11,7 +11,7 @@ RabbitMQ and ROADMAP are optional integrations.
 |---|---|
 | `pse.gp` | Core `Gp` optimizer, measurement loop, persistence, and plots |
 | `pse.gp_server` | Core Flask `GpServer`; runs `Gp.run()` in a background thread |
-| `pse.configuration`, `pse.streamlit_components` | GUI support; requires ROADMAP DataManager |
+| `pse.configuration`, `pse.streamlit_components` | GUI support using the shared DataManager file-management library |
 | `GUI/` | Streamlit application; launches the core Flask server |
 | `pse.roadmap.broker_worker` | Passive `PSEPointService` and RabbitMQ worker for Protocol Studio |
 | `pse.roadmap.gp_server` | `BrokerGpServer`; exposes the passive service over HTTP and starts its broker worker |
@@ -49,7 +49,13 @@ python -m streamlit run GUI/main.py
 ```
 
 The GUI's DataManager integration may require additional dependencies from that
-project. The legacy hardware integration separately requires `lh_manager` and
+project. The core GUI provides File System and Phase Space Explorer pages, with
+its job monitor embedded in the latter. It controls the core server and uses
+simulated Ackley measurements; application-specific integrations provide their
+own GUIs. Existing saved settings with a legacy `client` entry remain loadable;
+that obsolete entry is ignored.
+
+The legacy hardware integration separately requires `lh_manager` and
 its configured services; these are not installed by the broker extra.
 
 ## Core Python API
@@ -87,6 +93,20 @@ and `gp_hardware_shutdown()`. A measurement implementation must put its complete
 entry, including `value` and `variance`, on the supplied results queue. A server
 subclass can select that GP class by overriding `pse_go()` and calling
 `start_gp_thread(data, from_pause=from_pause, gpobject=YourGpClass)`.
+
+### Discrete GP candidates
+
+Pass `gp_discrete_points` as a nonempty numeric array of shape `(V, D)`, where
+`D` is the number of optimized parameters. Nested lists, tuples, NumPy arrays,
+and lists of NumPy rows are accepted; coordinates must be finite. PSE keeps
+candidate rows as a list for gpCAM point selection and a two-dimensional array
+for prediction, so selection stays within the supplied candidates.
+
+Explicit candidates are saved to `storage_path/evaluation_points.json` in the
+package's packed array format. To load them, pass a filename (string or
+`pathlib.Path`) or `gp_discrete_points="default file"` for that default path.
+Calling `gpcam_load_discrete_evaluation_points(filename)` on an existing optimizer
+updates both its candidates and prediction grid.
 
 ## Core HTTP server
 

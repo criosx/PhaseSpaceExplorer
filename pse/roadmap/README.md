@@ -68,6 +68,10 @@ Other configure settings include `project_name`, `signal_estimate`,
 `train_global_every`, `constraints`, and `downsample_seed`. In GP mode, constraints
 use records such as `{"terms": {"x": 1.0}, "op": "<=", "rhs": 0.8}`. The service
 constructs a feasible candidate set and restricts GP evaluation points to it.
+If no candidates satisfy the constraints on that grid, initialization raises
+`ValueError` and the service is not registered. It does not fall back to the
+unconstrained bounds. Check the bounds, step sizes, and constraints; a continuous
+solution may exist between sampled grid points.
 
 The current handlers publish:
 

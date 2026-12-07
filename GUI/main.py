@@ -10,11 +10,11 @@ import uuid
 from pse import configuration
 
 st.write("""
-# QCMD Phase Space Exploration
-Welcome to the QCMD Phase Space Exploration App.
+# Phase Space Explorer
+Configure and monitor Gaussian process optimization and grid-search runs.
 
 ## The App File System
-The Phasespace Explorer uses the ROADMAP datamanager for file storage. See the File System tab.
+Use the File System tab to choose where exploration data is stored.
 """)
 
 st.divider()

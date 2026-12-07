@@ -228,7 +228,6 @@ def start_stop_optimization(kwargs=None):
     Implementatio of the start/stop logic of the PSE exploration.
     :param kwargs: (dict) argurments to be passed through ultimately to gp.go_pse(). Base parameters are:
         :opt_acq: (str) the acquisition function of the gp optimizer (None if in grid mode)
-        :client: (str) the optimization client (ROADMAP, test function)
         :opt_optimizer: (str) optimizer ('grid' or 'gpcam')
         :init_iter: (int | None) initial (burn in) iterations for gpcam
         :gp_iter: (int | None) number of iterations for gpcam
@@ -623,10 +622,8 @@ def run_control(configuration, gp_discrete_points=None, kwargs=None):
         init_iter = None
         gp_iter = None
 
-    opts = ['ROADMAP', 'Test Ackley Function']
-    idx = opts.index(st.session_state.cfg.client)
-    client = col_opt_rc4.selectbox("client", opts, index=idx)
-    st.session_state.cfg.client = client
+    # The core GUI uses its core GP server. Application-specific GUIs select
+    # their own integrations; no legacy client selector is sent to this server.
     parallel_meas = col_opt_rc4.number_input('Parallel measurements', min_value=1,
                                            value=st.session_state.cfg.parallel_measurements, step=1, format='%i')
     st.session_state.cfg.parallel_measurements = parallel_meas
@@ -636,7 +633,6 @@ def run_control(configuration, gp_discrete_points=None, kwargs=None):
     kwargs2 = {
         'storage_path': str(st.session_state['pse_dir']),
         'acq_func': opt_acq,
-        'client': client,
         'optimizer': opt_optimizer,
         'gp_discrete_points': gp_discrete_points,
         'gpcam_init_dataset_size': init_iter,

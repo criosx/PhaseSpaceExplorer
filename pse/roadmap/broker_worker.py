@@ -159,14 +159,20 @@ class PSEPointService(Gp):
         if self.optimizer == "gpcam":
             if self._constraints:
                 feasible = self._build_feasible_space()
-                self.gp_discrete_points = feasible
-                self.feasible_point_count = len(feasible) if feasible is not None else 0
-                if feasible is not None:
-                    # gp_evaluation_points is built by Gp.__init__ from the full unconstrained
-                    # meshgrid. Overwrite it so prediction and plotting stay within the
-                    # feasible space (mirrors what Gp.__init__ does when discrete points
-                    # are passed at construction time).
-                    self.gp_evaluation_points = np.array(feasible)
+                # ROADMAP: None means unrestricted candidates elsewhere. Keep an
+                # empty feasible set explicitly empty, and reject it before GP
+                # initialization or service registration instead of falling back
+                # to the unconstrained grid created by Gp.__init__.
+                self.gp_discrete_points = feasible if feasible is not None else []
+                self.feasible_point_count = len(self.gp_discrete_points)
+                self.gp_evaluation_points = np.asarray(self.gp_discrete_points).reshape(
+                    -1, len(self.exp_par)
+                )
+                if self.feasible_point_count == 0:
+                    raise ValueError(
+                        "No feasible candidate points satisfy the ROADMAP constraints "
+                        "on the configured parameter grid. Check bounds, steps, and constraints."
+                    )
             elif self.gp_discrete_points is not None:
                 self.gp_discrete_points = self._filter_discrete_points()
             else:
@@ -353,7 +359,9 @@ class PSEPointService(Gp):
             "_build_feasible_space: %d feasible points from %d groups (%d params).",
             len(points), len(group_list), n_opt,
         )
-        return points if points else None
+        # An empty list is a constrained space with no candidates, not a request
+        # to use the unrestricted search space.
+        return points
 
     # ------------------------------------------------------------------
     # Public GP interface (called from PSEBrokerWorker via asyncio.to_thread)
