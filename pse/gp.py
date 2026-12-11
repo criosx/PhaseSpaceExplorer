@@ -33,17 +33,17 @@ def nice_interval(start=0, stop=1, step=None, numsteps=10):
         return [start, stop+1]
 
     exponent = math.floor(np.log(step)/np.log(10))
-    mantisse = step / pow(10, exponent)
+    mantissa = step / pow(10, exponent)
 
-    new_mantisse = 1
-    if math.fabs(mantisse-2) < math.fabs(mantisse-new_mantisse):
-        new_mantisse = 2
-    if math.fabs(mantisse-5) < math.fabs(mantisse-new_mantisse):
-        new_mantisse = 5
-    if math.fabs(mantisse-10) < math.fabs(mantisse-new_mantisse):
-        new_mantisse = 10
+    new_mantissa = 1
+    if math.fabs(mantissa-2) < math.fabs(mantissa-new_mantissa):
+        new_mantissa = 2
+    if math.fabs(mantissa-5) < math.fabs(mantissa-new_mantissa):
+        new_mantissa = 5
+    if math.fabs(mantissa-10) < math.fabs(mantissa-new_mantissa):
+        new_mantissa = 10
 
-    new_step = sign * new_mantisse * pow(10, exponent)
+    new_step = sign * new_mantissa * pow(10, exponent)
     new_start = math.floor(start/new_step) * new_step
     new_stop = math.ceil(stop/new_step) * new_step
 
@@ -413,7 +413,7 @@ class Gp:
         """
         print("Initializing simulated GP hardware...")
         time.sleep(10)
-        print("Simulated GP hardware intialized.")
+        print("Simulated GP hardware initialized.")
         return True
 
     def gp_hardware_shutdown(self):
@@ -459,7 +459,7 @@ class Gp:
                 args=None
             )
 
-        # those are Pandas dataframe colunns
+        # those are Pandas dataframe columns
         x = self.gpCAMstream['position'].to_numpy()
         if x.size != 0 and x.dtype == object:
             x = np.stack(x)
@@ -627,11 +627,11 @@ class Gp:
             # first collect any finished measurements as they update the model
             if not self.measurement_results_queue.empty():
                 collect_measurement(gpcam_initialized=True)
-            # can we start another measurment?
+            # can we start another measurement?
             elif (self.gpiteration < self.gpcam_iterations and
                   len(self.measurement_inprogress) < self.parallel_measurements):
                 # update hyperparameters
-                print('Hyperparamters:')
+                print('Hyperparameters:')
                 print(self.my_ae.get_hyperparameters())
                 n = self.parallel_measurements - len(self.measurement_inprogress)
                 n_max = self.parallel_measurements
@@ -690,7 +690,7 @@ class Gp:
     def gpcam_prediction(self, max_samplesize=500):
         """
         Creates a gp model prediction on all input points defined by the axes and steps of the optimization
-        problem defined during object intialization.
+        problem defined during object initialization.
         :param max_samplesize: maximum number of evaluation points for the variance and mutual information
         :return: no return value
         """
@@ -717,7 +717,7 @@ class Gp:
                 interp_var = interp1d(x, y, bounds_error=False, fill_value="extrapolate", kind="linear")
                 usvalues = interp_var(usgrid.reshape(-1))
             else:
-                # multi-dimenstional grid
+                # multi-dimensional grid
                 interp_var = LinearNDInterpolator(dsgrid, dsvalues, fill_value=np.nan)
                 usvalues = interp_var(usgrid)
 
@@ -826,7 +826,7 @@ class Gp:
             # implicitly converts one-element arrays when assigning to a scalar.
             y = np.asarray(result['value']).item()
             v = np.asarray(result['variance']).item()
-            print('Colected measurement results x, y, v: {}, {}, {}'.format(x, y, v))
+            print('Collected measurement results x, y, v: {}, {}, {}'.format(x, y, v))
             print('\n')
 
             # recreate indices
@@ -910,7 +910,7 @@ class Gp:
     def iterations_inprogress_save_to_file(self):
         """
         Saves the currently worked on iterations parameters to file for visualization. The data is obtained
-        from the measurment in progress queue.
+        from the measurement in progress queue.
         :return: None
         """
         output_df = pd.DataFrame()
