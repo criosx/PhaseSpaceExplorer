@@ -528,7 +528,7 @@ class ROADMAP_Gp(Gp):
         # do not need to wait for the result
         return True
 
-    def gp_hardware_intitialzation(self) -> bool:
+    def gp_hardware_initialization(self) -> bool:
 
         # control measurement
         self.controls: dict[str, dict] = self.load_controls()

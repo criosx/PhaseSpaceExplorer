@@ -488,7 +488,8 @@ class PSEPointService(Gp):
         """Record a completed trial result and update the model.
 
         For gpcam: updates the GP, re-applies phantom tells, trains if enough data.
-        For grid: writes value into self.results at the grid position; no GP update.
+        For grid: merges compatible readings with the cell's weighted mean;
+        incompatible readings follow the shared core replacement/rejection rule.
 
         Args:
             trial_id:  UUID returned by a prior request_point call.
@@ -511,19 +512,12 @@ class PSEPointService(Gp):
 
             if self.optimizer == "grid":
                 # Find the grid index for this position and store the result.
-                grid = list(itertools.product(*self.axes))
-                pos_tuple = tuple(float(v) for v in position)
                 try:
-                    idx = next(
-                        i for i, pt in enumerate(grid)
-                        if all(abs(a - b) < 1e-9 for a, b in zip(pt, pos_tuple))
-                    )
-                    nd_idx = list(np.ndindex(*self.steplist))[idx]
-                    self.results[nd_idx] = float(value)
-                    self.variances[nd_idx] = variance
-                    self.n_iter[nd_idx] += 1
-                except StopIteration:
+                    nd_idx = self.gridsearch_nearest_indices(position)
+                except ValueError:
                     logger.warning("submit_result: position %s not found in grid.", position)
+                else:
+                    self.gridsearch_record_observation(nd_idx, value, variance)
                 n = int(np.sum(~np.isnan(self.results)))
                 progress = min(n / max(self.results.size, 1), 1.0)
                 self.task_dict["progress"] = f"{progress * 100:.2f}%"
@@ -534,17 +528,16 @@ class PSEPointService(Gp):
                 return
 
             # gpcam path
-            self.gpCAMstream.loc[len(self.gpCAMstream)] = {
+            # Share real-observation recording with the core collector; trial
+            # tracking, phantom restoration, and training policy stay here.
+            self.gpcam_record_observation({
                 "parameter names": self.exp_par["name"].to_list(),
                 "position": position,
                 "value": float(value),
                 "variance": variance,
                 "mutual information": None,
                 "itlabel": len(self.gpCAMstream),
-            }
-
-            # Re-initialize with only real data (removes phantom points).
-            self.gpcam_init_ae(just_gpcamstream=True)
+            })
 
             # Re-add phantoms for any remaining in-flight trials.
             for pos in self._in_flight.values():
@@ -558,10 +551,7 @@ class PSEPointService(Gp):
                     self.task_dict["status"] = "retraining"
                     self.gpcam_train(method=method)
                     self.gpcam_prediction()
-                    hypars = self.my_ae.get_hyperparameters().tolist()
-                    for i, val in enumerate(hypars):
-                        self.gpCAMstream.at[self.gpCAMstream.index[-1], f"hy{i}"] = val
-                    self.gpCAMstream.at[self.gpCAMstream.index[-1], "mutual information"] = self.mutual_information_gpcam
+                    self.gpcam_record_diagnostics()
                     self.plot_results()
                 except Exception:
                     logger.exception(
@@ -715,10 +705,9 @@ class PSEPointService(Gp):
         """
         if not self._gp_has_data():
             return
-        pts = point.reshape(1, -1)
-        pred_mean = np.atleast_1d(self.my_ae.posterior_mean(pts)["m(x)"])
-        pred_var = np.atleast_1d([self.signal_estimate * 1e-7])
-        self.my_ae.tell(pts, pred_mean, pred_var, append=True)
+        # Keep sequential restoration: each point uses the posterior after the
+        # preceding phantom was added, unlike the core collector's batch update.
+        self.gpcam_add_pending_observations(point.reshape(1, -1))
 
 
 # ---------------------------------------------------------------------------

@@ -43,14 +43,14 @@ class TestGridSearch(unittest.TestCase):
 
                 with patch('pse.gp.Thread', ImmediateMeasurementThread), \
                         patch.object(gp, 'do_measurement', side_effect=measure) as measurement, \
-                        patch.object(gp, 'gp_hardware_intitialzation', return_value=True), \
+                        patch.object(gp, 'gp_hardware_initialization', return_value=True), \
                         patch.object(gp, 'gp_hardware_shutdown', return_value=True) as shutdown, \
                         patch.object(gp, 'plot_results'), patch('builtins.print'):
                     self.assertTrue(gp.run())
 
                 expected = np.array([[0., 5., 10.], [1., 6., 11.]])
                 np.testing.assert_allclose(gp.results, expected)
-                np.testing.assert_allclose(gp.variances, np.full((2, 3), .125))
+                np.testing.assert_allclose(gp.variances, np.full((2, 3), .0625))
                 np.testing.assert_array_equal(gp.n_iter, np.full((2, 3), 2))
                 self.assertEqual(measurement.call_count, 12)
                 self.assertEqual(gp.measurement_inprogress, [])

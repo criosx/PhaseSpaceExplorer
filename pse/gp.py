@@ -1,6 +1,7 @@
 from gpcam import GPOptimizer
 from os import path, mkdir
 import json
+import logging
 import math
 import matplotlib
 import matplotlib.pyplot as plt
@@ -15,6 +16,8 @@ from scipy.interpolate import NearestNDInterpolator
 import time
 
 matplotlib.use('Agg')
+
+logger = logging.getLogger(__name__)
 
 def nice_interval(start=0, stop=1, step=None, numsteps=10):
     """
@@ -399,14 +402,14 @@ class Gp:
         time.sleep(sleeptime)
 
         # THESE THREE LINES NEED DO BE PRESENT IN EVERY DERIVED METHOD
-        # TODO: Make this post-logic seemless for inheritance
+        # TODO: Make this post-logic seamless for inheritance
         entry['value'] = result
         entry['variance'] = variance
         q.put(entry)
 
         return result, variance
 
-    def gp_hardware_intitialzation(self):
+    def gp_hardware_initialization(self):
         """
         Method to be implemented in each subclass that initializes the measurement hardware.
         :return: (bool) True if successful, False otherwise.
@@ -507,64 +510,94 @@ class Gp:
         # ndarray inputs, so predictions do not keep using an obsolete grid.
         self._set_discrete_evaluation_points(unpack(packed))
 
+    def gpcam_record_observation(self, result):
+        """Append a real observation and replace the model's data from the stream.
+
+        Uses the existing observation-record format, including caller metadata.
+        The optimizer must already exist. Rebuilding removes temporary pending
+        observations and resets gpiteration to the number of real observations.
+        Callers own pending-trial bookkeeping and restoration, training, and
+        persistence; callers sharing a model must also provide synchronization.
+        """
+        self.gpCAMstream.loc[len(self.gpCAMstream)] = result
+        self.gpcam_init_ae(just_gpcamstream=True)
+
+    def gpcam_add_pending_observations(self, points):
+        """Append temporary posterior-mean observations for supplied positions.
+
+        Accept a single position or a batch with one position per row. Means
+        are evaluated for the whole batch before appending it to the optimizer.
+        The optimizer must already have data. Callers own pending-point tracking,
+        synchronization, and training; the real observation stream is unchanged.
+        """
+        points = np.atleast_2d(points)
+        if points.size == 0:
+            return
+        pred_mean = np.atleast_1d(self.my_ae.posterior_mean(points)["m(x)"])
+        pred_var = np.atleast_1d([self.signal_estimate * 1e-7] * points.shape[0])
+        self.my_ae.tell(points, pred_mean, pred_var, append=True)
+
+    def gpcam_record_diagnostics(self):
+        """Record current hyperparameters and mutual information on the last row.
+
+        Requires a nonempty observation stream. Callers decide when to train
+        and predict, and own plotting, persistence, and error handling.
+        """
+        hypars = self.my_ae.get_hyperparameters().tolist()
+        for i, val in enumerate(hypars):
+            self.gpCAMstream.at[self.gpCAMstream.index[-1], f"hy{i}"] = val
+        self.gpCAMstream.at[self.gpCAMstream.index[-1], 'mutual information'] = self.mutual_information_gpcam
+
+    def gpcam_collect_measurement(self, gpcam_initialized=False):
+        """Collect one queued result using the loop's existing update policy."""
+        result = self.measurement_results_queue.get()
+        x = np.array([result['position']])
+        y = np.array([result['value']])
+        v = np.array([result['variance']])
+        print('Collected measurement results x, y, v: {}, {}, {}'.format(x, y, v))
+        print('\n')
+        self.gpcam_record_observation(result)
+
+        # remove the current task from the in-progress list
+        self.measurement_inprogress = [item for item in self.measurement_inprogress
+                                       if not np.array_equal(item[1], result['position'])]
+        # add the number of already submitted iterations back
+        self.gpiteration += len(self.measurement_inprogress)
+        progress = float(len(self.gpCAMstream)) / float(self.gpcam_iterations)
+        self.task_dict['progress'] = '{:.2f}%'.format(progress * 100)
+
+        if gpcam_initialized:
+            # Do not train if more points will be added from the main loop
+            if not self.measurement_results_queue.empty():
+                if len(self.gpCAMstream) % self.train_global_every == 0:
+                    self.skipped_global_training = True
+                return
+
+            # retell the gpCAM optimizer the measuremnts in progress
+            if self.measurement_inprogress:
+                meas_points = [point[1] for point in self.measurement_inprogress]
+                self.gpcam_add_pending_observations(meas_points)
+
+            # train
+            if len(self.gpCAMstream) % self.train_global_every == 0 or self.skipped_global_training:
+                self.gpcam_train(method='global')
+                self.skipped_global_training = False
+            else:
+                self.gpcam_train(method='local')
+            self.gpcam_prediction()
+
+            self.gpcam_record_diagnostics()
+            self.plot_results()
+
+        self.results_io()
+        self.iterations_inprogress_save_to_file()
+        return
+
     def gpcam_optimization_loop(self):
         """
         The GP main optimization loop
         :return: (bool) True if all iterations finished, False otherwise.
         """
-        def collect_measurement(gpcam_initialized=False):
-            result = self.measurement_results_queue.get()
-            x = np.array([result['position']])
-            y = np.array([result['value']])
-            v = np.array([result['variance']])
-            print('Colected measurement results x, y, v: {}, {}, {}'.format(x, y, v))
-            print('\n')
-            self.gpCAMstream.loc[len(self.gpCAMstream)] = result
-            self.gpcam_init_ae(just_gpcamstream=True)
-
-            # remove the current task from the in-progress list
-            self.measurement_inprogress = [item for item in self.measurement_inprogress
-                                           if not np.array_equal(item[1], result['position'])]
-            # add the number of already submitted iterations back
-            self.gpiteration += len(self.measurement_inprogress)
-            progress = float(len(self.gpCAMstream)) / float(self.gpcam_iterations)
-            self.task_dict['progress'] = '{:.2f}%'.format(progress * 100)
-
-            if gpcam_initialized:
-                # Do not train if more points will be added from the main loop
-                if not self.measurement_results_queue.empty():
-                    if len(self.gpCAMstream) % self.train_global_every == 0:
-                        self.skipped_global_training = True
-                    return
-
-                # retell the gpCAM optimizer the measuremnts in progress
-                if self.measurement_inprogress:
-                    meas_points = [point[1] for point in self.measurement_inprogress]
-                    meas_points = np.atleast_1d(meas_points)
-                    pred_mean = np.atleast_1d(self.my_ae.posterior_mean(meas_points)["m(x)"])
-                    # pred_var = self.my_ae.posterior_covariance(pred_points, variance_only=True)["v(x)"]
-                    pred_var = np.atleast_1d([self.signal_estimate * 1e-7] * meas_points.shape[0])
-                    self.my_ae.tell(meas_points, pred_mean, pred_var, append=True)
-
-                # train
-                if len(self.gpCAMstream) % self.train_global_every == 0 or self.skipped_global_training:
-                    self.gpcam_train(method='global')
-                    self.skipped_global_training = False
-                else:
-                    self.gpcam_train(method='local')
-                self.gpcam_prediction()
-
-                hypars = self.my_ae.get_hyperparameters().tolist()
-                hycols = ['hy'+str(i) for i in range(len(hypars))]
-                for i, col in enumerate(hycols):
-                    self.gpCAMstream.at[self.gpCAMstream.index[-1], col] = hypars[i]
-                self.gpCAMstream.at[self.gpCAMstream.index[-1], 'mutual information'] = self.mutual_information_gpcam
-                self.plot_results()
-
-            self.results_io()
-            self.iterations_inprogress_save_to_file()
-            return
-
         # Using the gpCAM global optimizer
         self.gpcam_init_ae()
 
@@ -573,7 +606,7 @@ class Gp:
         while (self.gpiteration < self.gpcam_init_dataset_size and not self.task_dict['cancelled'] and
                not self.task_dict['paused']):
             if not self.measurement_results_queue.empty():
-                collect_measurement(gpcam_initialized=False)
+                self.gpcam_collect_measurement(gpcam_initialized=False)
             elif len(self.measurement_inprogress) < self.parallel_measurements:
                 print(f'Preparing initial measurement #{self.gpiteration}.')
                 if self.gpiteration == 0 and self.gp_discrete_points is not None:
@@ -610,7 +643,7 @@ class Gp:
                 print('Waiting for at least one measurement to finish.')
                 printed = True
             if not self.measurement_results_queue.empty():
-                collect_measurement(gpcam_initialized=False)
+                self.gpcam_collect_measurement(gpcam_initialized=False)
             else:
                 time.sleep(5)
 
@@ -626,7 +659,7 @@ class Gp:
 
             # first collect any finished measurements as they update the model
             if not self.measurement_results_queue.empty():
-                collect_measurement(gpcam_initialized=True)
+                self.gpcam_collect_measurement(gpcam_initialized=True)
             # can we start another measurement?
             elif (self.gpiteration < self.gpcam_iterations and
                   len(self.measurement_inprogress) < self.parallel_measurements):
@@ -656,11 +689,7 @@ class Gp:
                     # immediately block this point by updating the gp with the theoretical result
                     # will be later replaced
                     next_point = np.array(next_points['x'][0])
-                    pred_points = next_point.reshape(1, -1)
-                    pred_mean = np.atleast_1d(self.my_ae.posterior_mean(pred_points)["m(x)"])
-                    # pred_var = self.my_ae.posterior_covariance(pred_points, variance_only=True)["v(x)"]
-                    pred_var = np.atleast_1d([self.signal_estimate * 1e-7])
-                    self.my_ae.tell(pred_points, pred_mean, pred_var, append=True)
+                    self.gpcam_add_pending_observations(next_point.reshape(1, -1))
                     self.gpcam_train(method='local')
                     if submit_counter == n:
                         break
@@ -674,7 +703,7 @@ class Gp:
                 print('Paused. Waiting for remaining measurements to finish. Stop PSE to abort.')
                 printed = True
             if not self.measurement_results_queue.empty():
-                collect_measurement(gpcam_initialized=True)
+                self.gpcam_collect_measurement(gpcam_initialized=True)
             else:
                 print('Still waiting for remaining measurements to finish.')
                 print(self.measurement_inprogress)
@@ -818,37 +847,138 @@ class Gp:
         # self.my_ae.update_hyperparameters(opt_obj)
         return opt_obj
 
+    def gridsearch_nearest_indices(self, position, tolerance=0.1):
+        """Return the nearest grid point's index tuple, or raise ValueError.
+
+        Each coordinate must be within ``tolerance`` times the local axis
+        spacing of its nearest grid coordinate (inclusive). For nonuniform
+        axes, use the adjacent interval toward the supplied coordinate; beyond
+        an endpoint use its only adjacent interval. Singleton axes require an
+        exact match. Tolerance is a finite nonnegative fraction; zero is exact.
+        Equal-distance ties choose the lower coordinate. No Cartesian grid is
+        materialized, and returned indices refer to the original axis ordering.
+        """
+        position = np.asarray(position, dtype=float)
+        tolerance = float(tolerance)
+        if position.shape != (len(self.axes),) or not np.isfinite(position).all():
+            raise ValueError('Position must contain one finite coordinate per grid axis.')
+        if not np.isfinite(tolerance) or tolerance < 0:
+            raise ValueError('Grid tolerance must be a finite nonnegative fraction.')
+
+        indices = []
+        for axis, value in zip(self.axes, position):
+            axis = np.asarray(axis, dtype=float)
+            if axis.ndim != 1 or axis.size == 0 or not np.isfinite(axis).all():
+                raise ValueError('Grid axes must be nonempty finite one-dimensional arrays.')
+            order = np.argsort(axis)
+            ordered = axis[order]
+            if np.any(np.diff(ordered) <= 0):
+                raise ValueError('Grid axis coordinates must be distinct.')
+            nearest = int(np.argmin(np.abs(ordered - value)))
+            distance = abs(ordered[nearest] - value)
+            if distance != 0:
+                if len(ordered) == 1:
+                    raise ValueError('Position does not match the singleton grid axis.')
+                neighbor = nearest + (1 if value > ordered[nearest] else -1)
+                neighbor = min(max(neighbor, 0), len(ordered) - 1)
+                if neighbor == nearest:
+                    neighbor = 1 if nearest == 0 else nearest - 1
+                spacing = abs(ordered[neighbor] - ordered[nearest])
+                limit = tolerance * spacing
+                # Allow arithmetic roundoff at the inclusive tolerance boundary,
+                # without introducing an absolute tolerance for very fine grids.
+                if distance > limit and not np.isclose(distance, limit, rtol=1e-12, atol=0):
+                    raise ValueError('Position is outside the grid matching tolerance.')
+            indices.append(int(order[nearest]))
+        return tuple(indices)
+
+    def gridsearch_record_observation(self, indices, value, variance, compatibility_sigma=2.):
+        """Merge one independent reading into a grid cell; return whether retained.
+
+        Stored variance is the uncertainty of the weighted mean, not the spread
+        of individual readings. Its inverse already includes the weight of all
+        retained observations; multiplying again by n_iter would double-count.
+        Compatibility uses compatibility_sigma combined standard deviations.
+        An incompatible reading replaces a singleton, but is rejected once two
+        or more observations support the stored mean. Counts track only retained
+        observations. Callers own lookup, pending tasks, plotting, and saving.
+        """
+        value = float(np.asarray(value).item())
+        variance = float(np.asarray(variance).item())
+        compatibility_sigma = float(compatibility_sigma)
+        if not math.isfinite(value) or not math.isfinite(variance) or variance < 0:
+            raise ValueError('Grid readings require a finite value and a finite nonnegative variance.')
+        if not math.isfinite(compatibility_sigma) or compatibility_sigma < 0:
+            raise ValueError('Compatibility threshold must be finite and nonnegative.')
+
+        count = float(self.n_iter[indices])
+        old_value = float(self.results[indices])
+        if not math.isfinite(count) or count < 0 or not count.is_integer():
+            raise ValueError('Grid observation count must be a nonnegative integer.')
+        if count == 0 or math.isnan(old_value):
+            mean, mean_variance, count = value, variance, 1
+        else:
+            old_variance = float(self.variances[indices])
+            if not math.isfinite(old_value) or not math.isfinite(old_variance) or old_variance < 0:
+                raise ValueError('Stored grid statistics must have finite values and nonnegative variance.')
+            threshold = compatibility_sigma * math.hypot(math.sqrt(old_variance), math.sqrt(variance))
+            compatible = abs(value - old_value) <= threshold
+            if not compatible:
+                if count > 1:
+                    logger.warning('Rejected incompatible grid reading at %s: value=%s, stored=%s, count=%s.',
+                                   indices, value, old_value, count)
+                    return False
+                logger.warning('Replaced incompatible singleton at %s: old=%s, new=%s.',
+                               indices, old_value, value)
+                mean, mean_variance, count = value, variance, 1
+            else:
+                # Zero variance denotes an exact value. Handle its infinite
+                # precision explicitly rather than dividing by zero.
+                if old_variance == 0:
+                    mean, mean_variance = old_value, 0.
+                elif variance == 0:
+                    mean, mean_variance = value, 0.
+                else:
+                    scale = min(old_variance, variance)
+                    old_weight, new_weight = scale / old_variance, scale / variance
+                    total_weight = old_weight + new_weight
+                    mean = (old_weight / total_weight) * old_value + (new_weight / total_weight) * value
+                    mean_variance = scale / total_weight
+                count += 1
+
+        self.results[indices] = mean
+        self.variances[indices] = mean_variance
+        self.n_iter[indices] = count
+        return True
+
+    def gridsearch_collect_measurement(self):
+        """Collect one queued result into its nearest grid cell."""
+        result = self.measurement_results_queue.get()
+        x = np.array([result['position']])
+        # One measurement fills one scalar grid cell. NumPy 2 no longer
+        # implicitly converts one-element arrays when assigning to a scalar.
+        y = np.asarray(result['value']).item()
+        v = np.asarray(result['variance']).item()
+        print('Collected measurement results x, y, v: {}, {}, {}'.format(x, y, v))
+        print('\n')
+
+        indices = self.gridsearch_nearest_indices(result['position'])
+        self.gridsearch_record_observation(indices, y, v)
+
+        # Match by grid cell because the measured position may differ from the
+        # requested pending position within the allowed tolerance.
+        self.measurement_inprogress = [item for item in self.measurement_inprogress
+                                       if self.gridsearch_nearest_indices(item[1]) != indices]
+        # The result may arrive during the next traversal, before itindex
+        # exists there, or belong to a different concurrently measured cell.
+        progress = float(np.ravel_multi_index(tuple(indices), self.steplist)) / float(np.prod(self.steplist))
+        self.task_dict['progress'] = '{:.2f}%'.format(progress * 100)
+
+        self.results_io()
+        self.plot_results()
+        return
+
     def gridsearch_iterate_over_all_indices(self, refinement=False):
-        def collect_measurement():
-            result = self.measurement_results_queue.get()
-            x = np.array([result['position']])
-            # One measurement fills one scalar grid cell. NumPy 2 no longer
-            # implicitly converts one-element arrays when assigning to a scalar.
-            y = np.asarray(result['value']).item()
-            v = np.asarray(result['variance']).item()
-            print('Collected measurement results x, y, v: {}, {}, {}'.format(x, y, v))
-            print('\n')
-
-            # recreate indices
-            xflat = np.asarray(x).flatten()
-            indices = [np.where(np.asarray(axis) == value)[0][0] for axis, value in zip(self.axes, xflat)]
-            # the tuple() avoids fancy indexing since indices is a numpy array
-            self.results[tuple(indices)] = y
-            self.variances[tuple(indices)] = v
-            self.n_iter[tuple(indices)] += 1
-
-            # remove the current task from the in-progress list
-            self.measurement_inprogress = [item for item in self.measurement_inprogress
-                                           if not np.array_equal(item[1], result['position'])]
-            # The result may arrive during the next traversal, before itindex
-            # exists there, or belong to a different concurrently measured cell.
-            progress = float(np.ravel_multi_index(tuple(indices), self.steplist)) / float(np.prod(self.steplist))
-            self.task_dict['progress'] = '{:.2f}%'.format(progress * 100)
-
-            self.results_io()
-            self.plot_results()
-            return
-
         bWorkedOnIndex = False
         # the complicated iteration syntax is due the unknown dimensionality of the results space / arrays
         it = np.nditer(self.results, flags=['multi_index'])
@@ -857,7 +987,7 @@ class Gp:
                not self.task_dict['paused']):
             # first collect any finished measurements
             if not self.measurement_results_queue.empty():
-                collect_measurement()
+                self.gridsearch_collect_measurement()
             elif len(self.measurement_inprogress) < self.parallel_measurements:
                 itindex = it.multi_index
                 print('index : {}'.format(itindex))
@@ -1093,7 +1223,7 @@ class Gp:
 
         if not from_pause:
             # only intialize hardware if PSE was not paused before since hardware would already be initialized
-            if not self.gp_hardware_intitialzation():
+            if not self.gp_hardware_initialization():
                 self.task_dict['status'] = 'failure - could not initialize hardware'
                 return False
 
@@ -1131,6 +1261,19 @@ class Gp:
                     self.variances = pickle.load(file)
                 with open(path.join(self.spath, 'results', 'pse_grid_iterations.pkl'), 'rb') as file:
                     self.n_iter = pickle.load(file)
+                try:
+                    with open(path.join(self.spath, 'results', 'pse_grid_results.json')) as file:
+                        aggregation = json.load(file).get('aggregation')
+                except FileNotFoundError:
+                    aggregation = None
+                if aggregation is None:
+                    # Older grids retained only the last reading, despite a
+                    # larger repeat count. Only that single reading is recoverable.
+                    self.n_iter = np.where(np.isfinite(self.results), 1., 0.)
+                    logger.warning('Loaded legacy grid as one retained observation per populated cell; '
+                                   'previous overwritten readings cannot be recovered.')
+                elif aggregation != 'inverse_variance_mean_v1':
+                    raise ValueError('Unsupported grid aggregation format: ' + str(aggregation))
             else:
                 with open(path.join(self.spath, 'results', 'pse_grid_results.pkl'), 'wb') as file:
                     pickle.dump(self.results, file)
@@ -1143,6 +1286,7 @@ class Gp:
                 variances_data = pack(self.variances)
                 iterations_data = pack(self.n_iter)
                 json_out = {
+                    'aggregation': 'inverse_variance_mean_v1',
                     'results': results_data,
                     'variances': variances_data,
                     'iterations': iterations_data,
@@ -1202,10 +1346,4 @@ class Gp:
             self.task_dict['status'] = 'failure'
             self.measurement_aborted = True
 
-        return
-
-
-
-
-
-
+        return None

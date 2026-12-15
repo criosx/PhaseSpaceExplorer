@@ -142,7 +142,7 @@ if omitted).
 | Path | Contents |
 |---|---|
 | `results/gpCAMstream.pkl`, `results/gpCAMstream.json` | GP measurements and recorded per-iteration metadata |
-| `results/pse_grid_results.pkl`, `results/pse_grid_variances.pkl`, `results/pse_grid_iterations.pkl` | Grid results, variances, and repeat counts |
+| `results/pse_grid_results.pkl`, `results/pse_grid_variances.pkl`, `results/pse_grid_iterations.pkl` | Grid weighted means, variances of those means, and retained observation counts |
 | `results/pse_grid_results.json` | JSON grid results, axes, and parameter names |
 | `results/current_iterations.pkl` | In-progress measurements; broker mode records trial IDs |
 | `evaluation_points.json` | Explicitly supplied discrete candidate points, when saved by the optimizer |
@@ -152,6 +152,30 @@ Resume loads measurements from disk and initializes a new GP optimizer. The
 package does not write a `gp_state.pkl` snapshot of a live optimizer. Legacy
 ROADMAP hardware measurements additionally write `results/results.json` with raw
 measurements and controls.
+
+Core and ROADMAP grid measurements use the same aggregation rule. Independent
+readings are compatible when their values differ by at most two combined
+standard deviations: `abs(new - mean) <= 2 * sqrt(new_variance + mean_variance)`.
+Compatible readings are combined by inverse variance, with the combined variance
+equal to `1 / (1 / mean_variance + 1 / new_variance)`. The stored mean's precision
+already accounts for previous readings, so the observation count is not applied
+as an additional weight. Input variances describe uncertainty of the returned
+estimate, not standard deviation or uncorrected scatter of underlying samples.
+Zero variance denotes an exact estimate and is handled without division by zero.
+
+An incompatible reading replaces a single previous observation and resets its
+count to one. If at least two observations support the stored mean, the new
+reading is rejected and the stored statistics and count remain unchanged. Both
+cases are logged. `miniter` therefore counts retained observations; persistent
+disagreement may prevent a cell from reaching that target. This rule assumes a
+stable response at each grid cell and can reject genuine drift.
+
+The grid JSON output includes `aggregation: "inverse_variance_mean_v1"` so resume
+can distinguish these statistics from older files that overwrote measurements.
+When that marker is absent, each populated cell is loaded as one retained
+observation with its saved value and variance, and a warning is logged. Previously
+overwritten readings cannot be reconstructed. The files are updated to the new
+format on the next save.
 
 ## Tests
 

@@ -1,0 +1,113 @@
+"""Temporary observations preserve batching, shapes, and caller policies."""
+
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+import numpy as np
+
+from pse.gp import Gp
+from roadmap_test_support import load_broker_worker
+
+
+broker_worker = load_broker_worker()
+
+
+class TestGpCAMPending(unittest.TestCase):
+    def make_gp(self, cls=Gp):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        gp = cls(
+            exp_par=[dict(name=name, type='parameter', value=0., lower_opt=0.,
+                          upper_opt=1., step_opt=1., optimize=True)
+                     for name in ('x', 'y')],
+            storage_path=directory.name, resume=False, signal_estimate=2.,
+        )
+        gp.my_ae = Mock()
+        gp.gpcam_train = Mock()
+        gp.results_io = Mock()
+        gp.iterations_inprogress_save_to_file = Mock()
+        return gp
+
+    def test_single_position_and_scalar_mean_are_normalized_for_tell(self):
+        gp = self.make_gp()
+        gp.my_ae.posterior_mean.return_value = {'m(x)': .75}
+
+        gp.gpcam_add_pending_observations(np.array([0., 1.]))
+
+        np.testing.assert_array_equal(gp.my_ae.posterior_mean.call_args.args[0], [[0., 1.]])
+        args, kwargs = gp.my_ae.tell.call_args
+        np.testing.assert_array_equal(args[0], [[0., 1.]])
+        np.testing.assert_array_equal(args[1], [.75])
+        np.testing.assert_array_equal(args[2], [2e-7])
+        self.assertEqual(kwargs, {'append': True})
+        self.assertEqual(len(gp.gpCAMstream), 0)
+        self.assertEqual(gp.gpiteration, 0)
+        gp.gpcam_train.assert_not_called()
+        gp.results_io.assert_not_called()
+        gp.iterations_inprogress_save_to_file.assert_not_called()
+
+    def test_batch_means_are_computed_once_before_appending(self):
+        gp = self.make_gp()
+        events = Mock()
+        events.attach_mock(gp.my_ae.posterior_mean, 'mean')
+        events.attach_mock(gp.my_ae.tell, 'tell')
+        gp.my_ae.posterior_mean.return_value = {'m(x)': np.array([.25, .75])}
+
+        gp.gpcam_add_pending_observations([[0., 1.], [1., 0.]])
+
+        self.assertEqual([c[0] for c in events.mock_calls], ['mean', 'tell'])
+        args, kwargs = gp.my_ae.tell.call_args
+        np.testing.assert_array_equal(args[0], [[0., 1.], [1., 0.]])
+        np.testing.assert_array_equal(args[1], [.25, .75])
+        np.testing.assert_array_equal(args[2], [2e-7, 2e-7])
+        self.assertEqual(kwargs, {'append': True})
+
+    def test_empty_batch_does_not_touch_model(self):
+        gp = self.make_gp()
+        for points in ([], np.empty((0, 2))):
+            with self.subTest(points=points):
+                gp.gpcam_add_pending_observations(points)
+        gp.my_ae.posterior_mean.assert_not_called()
+        gp.my_ae.tell.assert_not_called()
+
+    def test_roadmap_without_real_data_keeps_phantom_guard(self):
+        gp = self.make_gp(broker_worker.PSEPointService)
+
+        gp._phantom_tell(np.array([0., 1.]))
+
+        gp.my_ae.posterior_mean.assert_not_called()
+        gp.my_ae.tell.assert_not_called()
+
+    def test_roadmap_restore_recalculates_mean_after_each_phantom(self):
+        gp = self.make_gp(broker_worker.PSEPointService)
+        gp.gpCAMstream.loc[0] = {
+            'parameter names': ['x', 'y'], 'position': np.array([0., 0.]),
+            'value': 3., 'variance': .01, 'mutual information': None, 'itlabel': 0,
+        }
+        gp._in_flight = {'first': np.array([0., 1.])}
+        events = Mock()
+        events.attach_mock(gp.my_ae.posterior_mean, 'mean')
+        events.attach_mock(gp.my_ae.tell, 'tell')
+        gp.my_ae.posterior_mean.side_effect = [
+            {'m(x)': np.array([.25])}, {'m(x)': np.array([.75])}]
+
+        gp.notify_in_flight('second', {'x': 1., 'y': 0.})
+
+        # Real data is restored first; each pending point then gets its own
+        # posterior evaluation and tell, preserving ROADMAP's sequential model.
+        self.assertEqual([c[0] for c in events.mock_calls],
+                         ['tell', 'mean', 'tell', 'mean', 'tell'])
+        tells = gp.my_ae.tell.call_args_list
+        self.assertEqual(tells[0].kwargs, {'append': False})
+        for item, position, mean in zip(tells[1:], [[0., 1.], [1., 0.]], [.25, .75]):
+            np.testing.assert_array_equal(item.args[0], [position])
+            np.testing.assert_array_equal(item.args[1], [mean])
+            np.testing.assert_array_equal(item.args[2], [2e-7])
+            self.assertEqual(item.kwargs, {'append': True})
+        self.assertEqual(len(gp.gpCAMstream), 1)
+        gp.gpcam_train.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()
