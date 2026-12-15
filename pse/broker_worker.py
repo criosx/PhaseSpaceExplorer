@@ -24,7 +24,9 @@ access to the GPOptimizer.
 """
 
 import asyncio
+from datetime import datetime
 import itertools
+import json
 import logging
 import os
 import threading
@@ -926,6 +928,16 @@ class PSEBrokerWorker:
         optimizer = payload.get("optimizer", "gpcam")
         storage_path = payload.get("storage_path") or f"pse_runs/{campaign_id}"
         os.makedirs(storage_path, exist_ok=True)
+
+        meta_path = os.path.join(storage_path, "campaign_meta.json")
+        if not os.path.exists(meta_path):
+            with open(meta_path, "w") as _fh:
+                json.dump({
+                    "campaign_id": campaign_id,
+                    "label": payload.get("project_name") or campaign_id,
+                    "optimizer": optimizer,
+                    "created_at": datetime.now().isoformat(),
+                }, _fh, indent=2)
 
         acq_func = payload.get("acq_func", "variance_target")
         if acq_func not in ACQUISITION_FUNCTIONS:

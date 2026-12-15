@@ -4,6 +4,7 @@ Connects to the GP server running on DEFAULT_PORT (no subprocess management,
 no File System tab required).  Intended for use in process-compose where the
 GP server is a separate service.
 """
+import json
 import pickle
 from pathlib import Path
 
@@ -74,15 +75,35 @@ with st.sidebar:
         archive_root = None
 
     if archive_root:
-        subdirs = sorted(
-            p for p in archive_root.iterdir()
-            if p.is_dir() and p != active
+        subdirs = [p for p in archive_root.iterdir() if p.is_dir() and p != active]
+
+        def _read_meta(p: Path) -> dict:
+            try:
+                with open(p / "campaign_meta.json") as fh:
+                    return json.load(fh)
+            except Exception:
+                return {}
+
+        metas = {p: _read_meta(p) for p in subdirs}
+        subdirs_sorted = sorted(
+            subdirs,
+            key=lambda p: metas[p].get("created_at", ""),
+            reverse=True,
         )
-        if subdirs:
+
+        def _label(p: Path) -> str:
+            meta = metas.get(p, {})
+            label = meta.get("label", "")
+            date_str = meta.get("created_at", "")[:16].replace("T", " ")
+            if label:
+                return f"{label} — {date_str}" if date_str else label
+            return p.name[:8] + "…"
+
+        if subdirs_sorted:
             selected = st.selectbox(
-                "Select directory to view",
-                options=[None] + subdirs,
-                format_func=lambda p: "— live campaign —" if p is None else p.name,
+                "Select archive to view",
+                options=[None] + subdirs_sorted,
+                format_func=lambda p: "— live campaign —" if p is None else _label(p),
             )
             st.session_state["_browse_override"] = selected
         else:
