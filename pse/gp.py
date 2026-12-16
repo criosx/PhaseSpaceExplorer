@@ -299,7 +299,7 @@ class Gp:
 
         # result queue for communicating with the measurement processes
         self.measurement_results_queue = Queue()
-        self.measurement_inprogress = []
+        self.measurement_in_progress = []
 
         # initialize new run if result dir is empty
         if resume and not os.listdir(path.join(self.spath, 'results')):
@@ -604,8 +604,25 @@ class Gp:
         self.plot_results()
 
     def gpcam_collect_measurement(self, gpcam_initialized=False):
-        """Collect one queued result using the loop's existing update policy."""
+        """Retrieve one queued result and process it with the core loop policy."""
         result = self.measurement_results_queue.get()
+        self.gpcam_process_measurement(
+            result,
+            gpcam_initialized=gpcam_initialized,
+            has_pending_results=lambda: not self.measurement_results_queue.empty()
+        )
+        return
+
+    def gpcam_process_measurement(self, result, gpcam_initialized=False,
+                                 has_pending_results=None):
+        """Process a completed observation using core bookkeeping and outputs.
+
+        No queue is read here. The optional has_pending_results callback is
+        checked after recording the result and updating pending work/progress,
+        at the original deferral point. If it returns True, remember any due
+        global training and defer training, outputs, and persistence. Direct
+        callers can omit it to process without deferral. Errors propagate.
+        """
         x = np.array([result['position']])
         y = np.array([result['value']])
         v = np.array([result['variance']])
@@ -614,23 +631,23 @@ class Gp:
         self.gpcam_record_observation(result)
 
         # remove the current task from the in-progress list
-        self.measurement_inprogress = [item for item in self.measurement_inprogress
-                                       if not np.array_equal(item[1], result['position'])]
+        self.measurement_in_progress = [item for item in self.measurement_in_progress
+                                        if not np.array_equal(item[1], result['position'])]
         # add the number of already submitted iterations back
-        self.gp_iteration += len(self.measurement_inprogress)
+        self.gp_iteration += len(self.measurement_in_progress)
         progress = float(len(self.gpCAMstream)) / float(self.gpcam_iterations)
         self.task_dict['progress'] = '{:.2f}%'.format(progress * 100)
 
         if gpcam_initialized:
             # Do not train if more points will be added from the main loop
-            if not self.measurement_results_queue.empty():
+            if has_pending_results is not None and has_pending_results():
                 if len(self.gpCAMstream) % self.train_global_every == 0:
                     self.skipped_global_training = True
                 return
 
             # retell the gpCAM optimizer the measurements in progress
-            if self.measurement_inprogress:
-                meas_points = [point[1] for point in self.measurement_inprogress]
+            if self.measurement_in_progress:
+                meas_points = [point[1] for point in self.measurement_in_progress]
                 self.gpcam_add_pending_observations(meas_points)
 
             # train
@@ -708,14 +725,14 @@ class Gp:
                not self.task_dict['paused']):
             if not self.measurement_results_queue.empty():
                 self.gpcam_collect_measurement(gpcam_initialized=False)
-            elif len(self.measurement_inprogress) < self.parallel_measurements:
+            elif len(self.measurement_in_progress) < self.parallel_measurements:
                 print(f'Preparing initial measurement #{self.gp_iteration}.')
                 if self.gp_iteration == 0 and self.gp_discrete_points is not None:
                     next_point = self.gp_discrete_points[0]
                 else:
                     # Get in-progress measurement points and stream points
                     meas_points = np.stack(
-                        [p[1] for p in self.measurement_inprogress]) if self.measurement_inprogress else None
+                        [p[1] for p in self.measurement_in_progress]) if self.measurement_in_progress else None
                     stream_array = self.gpCAMstream['position'].to_numpy()
                     stream_points = np.stack(stream_array) if stream_array.shape[0] > 0 else None
                     if meas_points is not None and stream_points is not None:
@@ -732,7 +749,7 @@ class Gp:
 
         # wait for at least one measurement to finished if currently all parallel capacity in use
         printed = False
-        while (len(self.measurement_inprogress) == self.parallel_measurements and
+        while (len(self.measurement_in_progress) == self.parallel_measurements and
                not self.task_dict['cancelled'] and not self.task_dict['paused']):
             if not printed:
                 print('Waiting for at least one measurement to finish.')
@@ -757,11 +774,11 @@ class Gp:
                 self.gpcam_collect_measurement(gpcam_initialized=True)
             # can we start another measurement?
             elif (self.gp_iteration < self.gpcam_iterations and
-                  len(self.measurement_inprogress) < self.parallel_measurements):
+                  len(self.measurement_in_progress) < self.parallel_measurements):
                 # update hyperparameters
                 print('Hyperparameters:')
                 print(self.my_ae.get_hyperparameters())
-                n = self.parallel_measurements - len(self.measurement_inprogress)
+                n = self.parallel_measurements - len(self.measurement_in_progress)
                 n_max = self.parallel_measurements
 
                 submit_counter = 0
@@ -783,7 +800,7 @@ class Gp:
                 time.sleep(5)
 
         printed = False
-        while self.measurement_inprogress and not self.task_dict["cancelled"] and self.task_dict["paused"]:
+        while self.measurement_in_progress and not self.task_dict["cancelled"] and self.task_dict["paused"]:
             if not printed:
                 print('Paused. Waiting for remaining measurements to finish. Stop PSE to abort.')
                 printed = True
@@ -791,10 +808,10 @@ class Gp:
                 self.gpcam_collect_measurement(gpcam_initialized=True)
             else:
                 print('Still waiting for remaining measurements to finish.')
-                print(self.measurement_inprogress)
+                print(self.measurement_in_progress)
                 time.sleep(60)
 
-        if not self.measurement_inprogress:
+        if not self.measurement_in_progress:
             # delete iterations in progress log file
             self.iterations_inprogress_delete_file()
 
@@ -1037,8 +1054,16 @@ class Gp:
         return True
 
     def gridsearch_collect_measurement(self):
-        """Collect one queued result into its nearest grid cell."""
+        """Retrieve one queued result and process it with the core grid policy."""
         result = self.measurement_results_queue.get()
+        return self.gridsearch_process_measurement(result)
+
+    def gridsearch_process_measurement(self, result):
+        """Process a supplied result using core grid bookkeeping and outputs.
+
+        Updates the nearest cell, completes matching pending work, updates
+        progress, saves, and plots without reading a queue. Errors propagate.
+        """
         x = np.array([result['position']])
         # One measurement fills one scalar grid cell. NumPy 2 no longer
         # implicitly converts one-element arrays when assigning to a scalar.
@@ -1052,8 +1077,8 @@ class Gp:
 
         # Match by grid cell because the measured position may differ from the
         # requested pending position within the allowed tolerance.
-        self.measurement_inprogress = [item for item in self.measurement_inprogress
-                                       if self.gridsearch_nearest_indices(item[1]) != indices]
+        self.measurement_in_progress = [item for item in self.measurement_in_progress
+                                        if self.gridsearch_nearest_indices(item[1]) != indices]
         # The result may arrive during the next traversal, before itindex
         # exists there, or belong to a different concurrently measured cell.
         progress = float(np.ravel_multi_index(tuple(indices), self.steplist)) / float(np.prod(self.steplist))
@@ -1073,7 +1098,7 @@ class Gp:
             # first collect any finished measurements
             if not self.measurement_results_queue.empty():
                 self.gridsearch_collect_measurement()
-            elif len(self.measurement_inprogress) < self.parallel_measurements:
+            elif len(self.measurement_in_progress) < self.parallel_measurements:
                 itindex = it.multi_index
                 print('index : {}'.format(itindex))
                 # run iteration if it is first time or the value in results is nan
@@ -1089,7 +1114,7 @@ class Gp:
                     self.work_on_iteration(position, itlabel)
                 it.iternext()
             else:
-                if not self.measurement_inprogress:
+                if not self.measurement_in_progress:
                     # delete iterations in progress log file
                     self.iterations_inprogress_delete_file()
                 time.sleep(5)
@@ -1129,7 +1154,7 @@ class Gp:
         :return: None
         """
         output_df = pd.DataFrame()
-        for argument in self.measurement_inprogress:
+        for argument in self.measurement_in_progress:
             _, position, itlabel = argument
             optpars = {}
             # cycle through all parameters
@@ -1424,7 +1449,7 @@ class Gp:
                 args=(optpars, itlabel, entry, q)
             )
             p.start()
-            self.measurement_inprogress.append(current_task_data)
+            self.measurement_in_progress.append(current_task_data)
             self.iterations_inprogress_save_to_file()
         except RuntimeError as e:
             print('Measurement failed outside of GP {}'.format(e))

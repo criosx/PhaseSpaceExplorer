@@ -39,6 +39,52 @@ class TestGridCollection(unittest.TestCase):
         return {'position': position, 'value': value, 'variance': variance,
                 'itlabel': 'completed', 'parameter names': ['x', 'y']}
 
+    def test_collector_retrieves_one_result_and_delegates_unchanged(self):
+        gp = self.gp
+        first, second = self.result([1., .5]), self.result([0., 1.])
+        gp.measurement_results_queue.put(first)
+        gp.measurement_results_queue.put(second)
+
+        with patch.object(gp, 'gridsearch_process_measurement', return_value=None) as process:
+            self.assertIsNone(gp.gridsearch_collect_measurement())
+
+        process.assert_called_once_with(first)
+        self.assertIs(process.call_args.args[0], first)
+        self.assertIs(gp.measurement_results_queue.get_nowait(), second)
+        self.assertTrue(gp.measurement_results_queue.empty())
+
+    def test_direct_processing_weights_or_rejects_reading_without_queue_access(self):
+        gp = self.gp
+        gp.measurement_results_queue = Mock()
+        gp.measurement_results_queue.get.side_effect = AssertionError('must not retrieve')
+        gp.measurement_results_queue.empty.side_effect = AssertionError('must not inspect queue')
+        gp.results[1, 1], gp.variances[1, 1], gp.n_iter[1, 1] = 10., 1., 2
+
+        for value in (11., 100.):
+            gp.measurement_in_progress = [(None, [1., .5], 'done'), (None, [0., 1.], 'pending')]
+            with patch('pse.gp.logger.warning') as warning:
+                self.assertIsNone(gp.gridsearch_process_measurement(
+                    self.result([1.04, .48], np.array([value]), np.array([1.]))))
+            self.assertEqual(warning.call_count, int(value == 100.))
+            self.assertEqual(gp.results[1, 1], 10.5)
+            self.assertEqual(gp.variances[1, 1], .5)
+            self.assertEqual(gp.n_iter[1, 1], 3)
+            self.assertEqual([item[2] for item in gp.measurement_in_progress], ['pending'])
+            self.assertEqual(gp.task_dict['progress'], '66.67%')
+        self.assertEqual(self.effects.mock_calls, [
+            call.results_io(), call.plot_results(), call.results_io(), call.plot_results()])
+
+    def test_direct_processing_propagates_lookup_failure_without_queue_or_save(self):
+        gp = self.gp
+        gp.measurement_results_queue = Mock()
+
+        with self.assertRaises(ValueError):
+            gp.gridsearch_process_measurement(self.result([1., .56]))
+
+        gp.measurement_results_queue.get.assert_not_called()
+        gp.measurement_results_queue.empty.assert_not_called()
+        self.assertEqual(self.effects.mock_calls, [])
+
     def test_collects_one_scalar_cell_and_preserves_other_pending_measurements(self):
         gp = self.gp
         for represent in (float, np.float64, lambda value: np.array([value])):
@@ -47,7 +93,7 @@ class TestGridCollection(unittest.TestCase):
                 gp.variances.fill(np.nan)
                 gp.n_iter.fill(0)
                 self.effects.reset_mock()
-                gp.measurement_inprogress = [
+                gp.measurement_in_progress = [
                     (None, [1., .5], 'done'), (None, np.array([0., 1.]), 'pending')]
                 gp.measurement_results_queue.put(
                     self.result(np.array([1., .5]), represent(7.), represent(.125)))
@@ -64,7 +110,7 @@ class TestGridCollection(unittest.TestCase):
                 counts = np.zeros((2, 3), dtype=int)
                 counts[1, 1] = 1
                 np.testing.assert_array_equal(gp.n_iter, counts)
-                self.assertEqual([item[2] for item in gp.measurement_inprogress], ['pending'])
+                self.assertEqual([item[2] for item in gp.measurement_in_progress], ['pending'])
                 self.assertIs(gp.measurement_results_queue.get_nowait(), later)
                 self.assertTrue(gp.measurement_results_queue.empty())
                 # Existing grid progress uses the completed cell's flat index,
@@ -96,7 +142,7 @@ class TestGridCollection(unittest.TestCase):
         gp.results.fill(7.)
         gp.variances.fill(.125)
         gp.n_iter.fill(1)
-        gp.measurement_inprogress = [(None, [1., .5], 'delayed')]
+        gp.measurement_in_progress = [(None, [1., .5], 'delayed')]
         gp.measurement_results_queue.put(self.result([1., .5]))
 
         with patch.object(gp, 'gridsearch_collect_measurement',
@@ -108,12 +154,12 @@ class TestGridCollection(unittest.TestCase):
         dispatch.assert_not_called()
         self.assertEqual(gp.results[1, 1], 7.)
         self.assertEqual(gp.n_iter[1, 1], 2)
-        self.assertEqual(gp.measurement_inprogress, [])
+        self.assertEqual(gp.measurement_in_progress, [])
         self.assertEqual(gp.task_dict['progress'], '66.67%')
 
     def test_position_outside_tolerance_does_not_save(self):
         gp = self.gp
-        gp.measurement_inprogress = [(None, [1., .56], 'pending')]
+        gp.measurement_in_progress = [(None, [1., .56], 'pending')]
         gp.measurement_results_queue.put(self.result([1., .56]))
 
         with self.assertRaises(ValueError):
@@ -122,7 +168,7 @@ class TestGridCollection(unittest.TestCase):
         self.assertTrue(np.isnan(gp.results).all())
         self.assertTrue(np.isnan(gp.variances).all())
         self.assertTrue((gp.n_iter == 0).all())
-        self.assertEqual(len(gp.measurement_inprogress), 1)
+        self.assertEqual(len(gp.measurement_in_progress), 1)
         self.assertEqual(self.effects.mock_calls, [])
 
 

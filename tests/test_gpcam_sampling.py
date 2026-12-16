@@ -53,7 +53,7 @@ class TestGpCAMSampling(unittest.TestCase):
         self.assertTrue(np.shares_memory(point, gp.gp_evaluation_points))
         self.assertEqual(draw.call_count, 3)
         self.assertEqual(gp.gp_iteration, 0)
-        self.assertEqual(gp.measurement_inprogress, [])
+        self.assertEqual(gp.measurement_in_progress, [])
         gp.my_ae.ask.assert_not_called()
         gp.my_ae.tell.assert_not_called()
 
@@ -112,7 +112,7 @@ class TestGpCAMSampling(unittest.TestCase):
 
     def run_until_one_dispatch(self, gp):
         def dispatch(point, iteration):
-            gp.measurement_inprogress.append((None, point, str(iteration)))
+            gp.measurement_in_progress.append((None, point, str(iteration)))
             gp.task_dict['cancelled'] = True
         gp.work_on_iteration = Mock(side_effect=dispatch)
         with patch('pse.gp.GPOptimizer', return_value=gp.my_ae):
@@ -131,7 +131,7 @@ class TestGpCAMSampling(unittest.TestCase):
     def test_core_initial_sampling_excludes_completed_and_pending_positions(self):
         gp = self.make_gp(parallel_measurements=2)
         self.seed(gp, [0.])
-        gp.measurement_inprogress = [(None, np.array([1.]), 'pending')]
+        gp.measurement_in_progress = [(None, np.array([1.]), 'pending')]
         with patch('numpy.random.randint', side_effect=[0, 2, 1]) as draw:
             point = self.run_until_one_dispatch(gp)
         np.testing.assert_array_equal(point, [.5])

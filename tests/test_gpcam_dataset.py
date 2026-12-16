@@ -49,7 +49,7 @@ class TestGpCAMDataset(unittest.TestCase):
         })
         gp.gpCAMstream['hy0'] = 8.
         gp.gpcam_add_pending_observations([[1., 1.]])
-        gp.measurement_inprogress = [(None, [1., 1.], 'pending')]
+        gp.measurement_in_progress = [(None, [1., 1.], 'pending')]
         optimizer = gp.my_ae
 
         self.assertIsNone(gp.gpcam_replace_dataset(DATA))
@@ -63,7 +63,7 @@ class TestGpCAMDataset(unittest.TestCase):
         self.assertEqual(gp.gpCAMstream['itlabel'].tolist(), [0, 1])
         self.assertTrue(gp.gpCAMstream['hy0'].isna().all())
         self.assertTrue(gp.gpCAMstream['mutual information'].isna().all())
-        self.assertEqual(gp.measurement_inprogress, [(None, [1., 1.], 'pending')])
+        self.assertEqual(gp.measurement_in_progress, [(None, [1., 1.], 'pending')])
         self.assertEqual(effects.mock_calls, [])
 
     def test_replacement_preserves_defaults_and_reloads_only_once(self):

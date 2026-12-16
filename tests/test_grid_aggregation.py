@@ -127,11 +127,11 @@ class TestGridAggregationIntegration(unittest.TestCase):
                 for n, value in enumerate((1., 1.2, 10., 1.1)):
                     with patch('builtins.print'), patch('pse.gp.logger.warning') as warning:
                         if cls is Gp:
-                            gp.measurement_inprogress = [(None, [0.], 'trial')]
+                            gp.measurement_in_progress = [(None, [0.], 'trial')]
                             gp.measurement_results_queue.put({
                                 'position': [0.], 'value': value, 'variance': .01})
                             gp.gridsearch_collect_measurement()
-                            self.assertEqual(gp.measurement_inprogress, [])
+                            self.assertEqual(gp.measurement_in_progress, [])
                         else:
                             gp._in_flight['trial'] = np.array([0.])
                             gp.submit_result('trial', value, .01)

@@ -1,7 +1,7 @@
 # PhaseSpaceExplorer agent handover
 
 Updated: 2026-12-16. All repository paths below are relative to the project root.
-Current baseline: commit `8f44f65` (`splitting pse gpcam optimization loop into
+Current baseline: commit `74177e5` (`splitting pse gpcam optimization loop into
 separate functions that can be reused`); working tree was clean before this
 handover update. Recheck the current checkout before making changes.
 
@@ -150,8 +150,9 @@ an independently bounded plotting grid. This was a proposal, not approved work.
 
 ## Validation and environment
 
-On 2026-12-16, **all 140 tests passed** after the sampling/acquisition extraction
-(112 tests passed on the baseline before these patches). Run the suite from the repository root
+On 2026-12-16, **all 149 tests passed** after separating core queue retrieval
+from result processing (140 tests passed on the baseline before this patch).
+Run the suite from the repository root
 using a Python environment with the core dependencies installed:
 
 ```bash
@@ -188,11 +189,22 @@ The user requested incremental refactoring of `Gp.gpcam_optimization_loop()`
 and the passive service's `submit_result()`, preserving each caller's scheduling,
 training, exception handling, persistence order, and local edits.
 
-Completed in this line of work (the output-refresh and dataset-replacement
-extractions follow the baseline commit and are currently in the working tree):
+Completed in this line of work (the queue/result-processing separation follows
+the baseline commit and is currently in the working tree):
 
 - Extracted `gpcam_collect_measurement()` and `gridsearch_collect_measurement()`
   from their loop closures into methods on `Gp`.
+- Separated those collectors into single-result queue wrappers and direct core
+  processors: `gpcam_process_measurement(result, gpcam_initialized=False,
+  has_pending_results=None)` and `gridsearch_process_measurement(result)`.
+  Processors retain core bookkeeping, progress, persistence, outputs, and error
+  propagation; they do not retrieve or inspect queues. The GP wrapper supplies a
+  callback to check pending results after recording/bookkeeping, preserving the
+  timing of training deferral even if another result arrives during processing.
+  Direct GP callers can omit that callback to process without deferral.
+  ROADMAP keeps its own result-processing policy and still uses shared numerical
+  helpers rather than these core-policy processors. Nine regression tests cover
+  delegation, direct processing, callback timing, deferral, and failure behavior.
 - Shared `gpcam_record_observation(result)`: append a real stream record and
   rebuild model data via `gpcam_init_ae(just_gpcamstream=True)`, removing phantoms.
   This resets `gp_iteration` to the number of real observations; core adds its
@@ -286,7 +298,8 @@ Remaining behavior differences are intentional until separately agreed:
 Current continuation plan (distinct from historical review issue numbers):
 
 1. Agree on progress semantics before combining progress reporting.
-2. Separate queue retrieval from processing completed observations.
+2. Separate queue retrieval from processing completed observations
+   — completed on 2026-12-16.
 3. Extract shared post-training output refresh: prediction, diagnostics, plotting
    — completed on 2026-12-16.
 4. Move full real-dataset replacement used by ROADMAP `retrain()` into core
@@ -300,8 +313,9 @@ item 3 of this continuation plan, then separately authorized and completed item
 empty replacement so gpCAM also loses its old data. That fix is complete while
 preserving the remaining behavior. Item 5 was then separately authorized and
 completed while retaining each caller's sampling and acquisition policies.
-All 140 tests pass and `git diff --check` is clean. Continuation items 1 and 2
-have not been implemented.
+Item 2 was then authorized and completed with behavior-preserving tests.
+All 149 tests pass and `git diff --check` is clean. Only continuation item 1
+(progress semantics) remains unimplemented from this plan.
 The historical hardware-lifecycle issue 3 above remains deferred.
 
 ## Context to read next

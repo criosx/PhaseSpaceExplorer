@@ -39,12 +39,122 @@ class TestGpCAMCollection(unittest.TestCase):
                 'value': value, 'variance': .01, 'mutual information': None,
                 'itlabel': len(self.gp.gpCAMstream)}
 
+    def test_collector_retrieves_one_result_and_forwards_phase_and_pending_check(self):
+        gp = self.gp
+        for initialized in (False, True):
+            with self.subTest(initialized=initialized):
+                first, second = self.result(0.), self.result(.5)
+                gp.measurement_results_queue.put(first)
+                gp.measurement_results_queue.put(second)
+
+                def process(result, gpcam_initialized, has_pending_results):
+                    self.assertIs(result, first)
+                    self.assertEqual(gpcam_initialized, initialized)
+                    self.assertTrue(has_pending_results())
+
+                with patch.object(gp, 'gpcam_process_measurement', side_effect=process) as process_mock:
+                    self.assertIsNone(gp.gpcam_collect_measurement(gpcam_initialized=initialized))
+
+                process_mock.assert_called_once()
+                self.assertIs(gp.measurement_results_queue.get_nowait(), second)
+                self.assertTrue(gp.measurement_results_queue.empty())
+
+    def test_direct_processing_updates_model_pending_progress_and_outputs_without_queue(self):
+        gp = self.gp
+        gp.measurement_results_queue = Mock()
+        gp.measurement_results_queue.get.side_effect = AssertionError('must not retrieve')
+        gp.measurement_results_queue.empty.side_effect = AssertionError('must not inspect queue')
+        gp.measurement_in_progress = [(None, np.array([0.]), 'done'),
+                                      (None, np.array([1.]), 'pending')]
+
+        self.assertIsNone(gp.gpcam_process_measurement(self.result(0.), gpcam_initialized=True))
+
+        self.assertEqual(len(gp.gpCAMstream), 1)
+        self.assertEqual(gp.gpCAMstream.iloc[0]['value'], 3.)
+        self.assertEqual([item[2] for item in gp.measurement_in_progress], ['pending'])
+        self.assertEqual(gp.gp_iteration, 2)
+        self.assertEqual(gp.task_dict['progress'], '25.00%')
+        self.assertEqual(gp.my_ae.tell.call_count, 2)
+        self.assertEqual(gp.gpCAMstream.iloc[-1]['hy0'], 1.)
+        self.assertEqual(self.effects.mock_calls, [
+            call.gpcam_train(method='local'), call.gpcam_prediction(),
+            call.plot_results(), call.results_io(), call.iterations_inprogress_save_to_file()])
+
+    def test_direct_processing_checks_deferral_after_bookkeeping_and_remembers_global_training(self):
+        gp = self.gp
+        gp.measurement_results_queue = Mock()
+        gp.gpCAMstream.loc[0] = self.result(0.)
+        gp.measurement_in_progress = [(None, np.array([.5]), 'done'),
+                                      (None, np.array([1.]), 'pending')]
+
+        def pending_check():
+            self.assertEqual(len(gp.gpCAMstream), 2)
+            self.assertEqual(gp.gp_iteration, 3)
+            self.assertEqual([item[2] for item in gp.measurement_in_progress], ['pending'])
+            self.assertEqual(gp.task_dict['progress'], '50.00%')
+            return True
+
+        pending = Mock(side_effect=pending_check)
+        gp.gpcam_process_measurement(self.result(.5), gpcam_initialized=True,
+                                     has_pending_results=pending)
+
+        pending.assert_called_once_with()
+        self.assertTrue(gp.skipped_global_training)
+        self.assertEqual(self.effects.mock_calls, [])
+        gp.my_ae.posterior_mean.assert_not_called()
+
+        gp.gpcam_process_measurement(self.result(1.), gpcam_initialized=True)
+
+        gp.measurement_results_queue.get.assert_not_called()
+        gp.measurement_results_queue.empty.assert_not_called()
+        gp.gpcam_train.assert_called_once_with(method='global')
+        self.assertFalse(gp.skipped_global_training)
+        self.assertEqual(gp.task_dict['progress'], '75.00%')
+
+    def test_collector_sees_results_arriving_during_observation_recording(self):
+        gp = self.gp
+        first, second = self.result(0.), self.result(.5)
+        gp.measurement_results_queue.put(first)
+        record_observation = gp.gpcam_record_observation
+
+        def record_and_receive(result):
+            record_observation(result)
+            gp.measurement_results_queue.put(second)
+
+        with patch.object(gp, 'gpcam_record_observation', side_effect=record_and_receive):
+            gp.gpcam_collect_measurement(gpcam_initialized=True)
+
+        self.assertEqual(len(gp.gpCAMstream), 1)
+        self.assertEqual(self.effects.mock_calls, [])
+        self.assertIs(gp.measurement_results_queue.get_nowait(), second)
+
+    def test_direct_initial_processing_does_not_check_deferral_or_train(self):
+        gp = self.gp
+        pending = Mock(side_effect=AssertionError('initial processing must not check'))
+
+        gp.gpcam_process_measurement(self.result(0.), has_pending_results=pending)
+
+        pending.assert_not_called()
+        self.assertEqual(self.effects.mock_calls, [
+            call.results_io(), call.iterations_inprogress_save_to_file()])
+
+    def test_direct_processing_propagates_model_failure_without_saving(self):
+        gp = self.gp
+        gp.measurement_results_queue = Mock()
+        gp.my_ae.tell.side_effect = RuntimeError('model failed')
+
+        with self.assertRaisesRegex(RuntimeError, 'model failed'):
+            gp.gpcam_process_measurement(self.result(0.), gpcam_initialized=True)
+
+        self.assertEqual(self.effects.mock_calls, [])
+        gp.measurement_results_queue.get.assert_not_called()
+
     def test_initial_collection_updates_real_data_pending_count_and_saves(self):
         gp = self.gp
         result = self.result(0.)
         gp.measurement_results_queue.put(result)
-        gp.measurement_inprogress = [(None, np.array([0.]), 'done'),
-                                     (None, np.array([1.]), 'pending')]
+        gp.measurement_in_progress = [(None, np.array([0.]), 'done'),
+                                      (None, np.array([1.]), 'pending')]
 
         self.assertIsNone(gp.gpcam_collect_measurement())
 
@@ -52,7 +162,7 @@ class TestGpCAMCollection(unittest.TestCase):
         self.assertEqual(len(gp.gpCAMstream), 1)
         self.assertEqual(gp.gpCAMstream.iloc[0]['value'], 3.)
         np.testing.assert_array_equal(gp.gpCAMstream.iloc[0]['position'], [0.])
-        self.assertEqual([item[2] for item in gp.measurement_inprogress], ['pending'])
+        self.assertEqual([item[2] for item in gp.measurement_in_progress], ['pending'])
         self.assertEqual(gp.gp_iteration, 2)
         self.assertEqual(gp.task_dict['progress'], '25.00%')
         args, kwargs = gp.my_ae.tell.call_args
@@ -67,8 +177,8 @@ class TestGpCAMCollection(unittest.TestCase):
     def test_initialized_collection_restores_pending_points_before_local_training(self):
         gp = self.gp
         gp.measurement_results_queue.put(self.result(0.))
-        gp.measurement_inprogress = [(None, np.array([0.]), 'done'),
-                                     (None, np.array([1.]), 'pending')]
+        gp.measurement_in_progress = [(None, np.array([0.]), 'done'),
+                                      (None, np.array([1.]), 'pending')]
 
         gp.gpcam_collect_measurement(gpcam_initialized=True)
 
@@ -111,9 +221,9 @@ class TestGpCAMCollection(unittest.TestCase):
     def test_collection_restores_multiple_pending_points_as_one_batch(self):
         gp = self.gp
         gp.measurement_results_queue.put(self.result(0.))
-        gp.measurement_inprogress = [(None, np.array([0.]), 'done'),
-                                     (None, np.array([.5]), 'pending1'),
-                                     (None, np.array([1.]), 'pending2')]
+        gp.measurement_in_progress = [(None, np.array([0.]), 'done'),
+                                      (None, np.array([.5]), 'pending1'),
+                                      (None, np.array([1.]), 'pending2')]
         gp.my_ae.posterior_mean.return_value = {'m(x)': np.array([.25, .75])}
 
         gp.gpcam_collect_measurement(gpcam_initialized=True)
@@ -147,13 +257,13 @@ class TestGpCAMCollection(unittest.TestCase):
         events.attach_mock(gp.gpcam_train, 'train')
 
         def dispatch(point, iteration):
-            gp.measurement_inprogress.append((None, point, str(iteration)))
+            gp.measurement_in_progress.append((None, point, str(iteration)))
 
         gp.work_on_iteration = Mock(side_effect=dispatch)
         events.attach_mock(gp.work_on_iteration, 'dispatch')
 
         def train(method):
-            if method == 'local' and len(gp.measurement_inprogress) == 2:
+            if method == 'local' and len(gp.measurement_in_progress) == 2:
                 gp.task_dict['cancelled'] = True
 
         gp.gpcam_train.side_effect = train
