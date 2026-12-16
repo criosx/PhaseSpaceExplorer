@@ -42,7 +42,7 @@ class TestGpCAMPending(unittest.TestCase):
         np.testing.assert_array_equal(args[2], [2e-7])
         self.assertEqual(kwargs, {'append': True})
         self.assertEqual(len(gp.gpCAMstream), 0)
-        self.assertEqual(gp.gpiteration, 0)
+        self.assertEqual(gp.gp_iteration, 0)
         gp.gpcam_train.assert_not_called()
         gp.results_io.assert_not_called()
         gp.iterations_inprogress_save_to_file.assert_not_called()

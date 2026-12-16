@@ -56,7 +56,7 @@ def make_service() -> PSEPointService:
     service._lock = threading.Lock()
     service._paused = False
     service._in_flight: dict = {}
-    service.gpiteration = 0
+    service.gp_iteration = 0
     service.exp_par = EXP_PAR
     service.acq_func = MagicMock()
     service.gp_discrete_points = [[0.1, 0.0], [0.2, 0.1], [0.3, 0.2]]
@@ -117,10 +117,10 @@ class TestRequestPoint(unittest.TestCase):
         trial_id, _, _ctx = service.request_point()
         assert trial_id in service._in_flight
 
-    def test_increments_gpiteration(self):
+    def test_increments_gp_iteration(self):
         service = make_service()
         service.request_point()
-        assert service.gpiteration == 1
+        assert service.gp_iteration == 1
 
     def test_phantom_tell_called(self):
         service = make_service()

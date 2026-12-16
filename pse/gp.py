@@ -219,7 +219,7 @@ class Gp:
         self.gpcam_iterations = gpcam_iterations
         self.gpcam_init_dataset_size = gpcam_init_dataset_size
         self.gpcam_step = gpcam_step
-        self.gpiteration = 0
+        self.gp_iteration = 0
         # global flag for an occuring measurement failure
         self.measurement_aborted = False
         self.keep_plots = keep_plots
@@ -342,11 +342,30 @@ class Gp:
             if not resume:
                 columns = ['parameter names', 'position', 'value', 'variance', 'mutual information', 'itlabel']
                 self.gpCAMstream = pd.DataFrame(columns=columns)
-                self.gpiteration = 0
+                self.gp_iteration = 0
 
         self.prediction_gpcam = np.zeros(self.steplist)
         self.prediction_var_gpcam = np.zeros(self.steplist)
         self.mutual_information_gpcam = None
+
+    def _set_discrete_evaluation_points(self, points):
+        message = (
+            "gp_discrete_points must be a nonempty finite numeric array of shape "
+            f"(number of points, {len(self.exp_par)} optimized parameters)."
+        )
+        try:
+            points = np.array(points, dtype=float, copy=True)
+        except (TypeError, ValueError) as error:
+            raise ValueError(message) from error
+        if (points.ndim != 2 or points.shape[0] == 0
+                or points.shape[1] != len(self.exp_par) or not np.isfinite(points).all()):
+            raise ValueError(message)
+
+        # Prediction needs a V x D array for shape checks and indexed sampling.
+        # gpCAM ask() instead requires a list of 1-D arrays for discrete points;
+        # passing an ndarray there would mean continuous search bounds.
+        self.gp_evaluation_points = points
+        self.gp_discrete_points = [row for row in points]
 
 
     def do_measurement(self, optpars, it_label, entry, q):
@@ -429,6 +448,16 @@ class Gp:
         print("Simulated GP hardware shutdown.")
         return True
 
+    def _gpcam_new_optimizer(self, hyperparameters):
+        """Build an optimizer without observations using the core settings."""
+        return GPOptimizer(
+            init_hyperparameters=hyperparameters,
+            gp2Scale=False,
+            calc_inv=False,
+            ram_economy=False,
+            args=None
+        )
+
     def gpcam_init_ae(self, just_gpcamstream=False):
         if not just_gpcamstream:
             # Compute Input Ranges
@@ -454,13 +483,7 @@ class Gp:
             hyperpars = np.array([amplitude_init] + length_scale_init)
             self.hyper_bounds = np.array([amplitude_bounds] + length_scale_bounds)
 
-            self.my_ae = GPOptimizer(
-                init_hyperparameters=hyperpars,
-                gp2Scale=False,
-                calc_inv=False,
-                ram_economy=False,
-                args=None
-            )
+            self.my_ae = self._gpcam_new_optimizer(hyperpars)
 
         # those are Pandas dataframe columns
         x = self.gpCAMstream['position'].to_numpy()
@@ -474,34 +497,15 @@ class Gp:
             x = np.atleast_1d(x)
             y = np.atleast_1d(y)
             v = np.atleast_1d(v)
-            self.gpiteration = len(x)
+            self.gp_iteration = len(x)
             # tell the optimizer the data that was already collected
             self.my_ae.tell(x, y, v, append=False)
         else:
             x = None
             y = None
             v = None
-            self.gpiteration = 0
+            self.gp_iteration = 0
         return
-
-    def _set_discrete_evaluation_points(self, points):
-        message = (
-            "gp_discrete_points must be a nonempty finite numeric array of shape "
-            f"(number of points, {len(self.exp_par)} optimized parameters)."
-        )
-        try:
-            points = np.array(points, dtype=float, copy=True)
-        except (TypeError, ValueError) as error:
-            raise ValueError(message) from error
-        if (points.ndim != 2 or points.shape[0] == 0
-                or points.shape[1] != len(self.exp_par) or not np.isfinite(points).all()):
-            raise ValueError(message)
-
-        # Prediction needs a V x D array for shape checks and indexed sampling.
-        # gpCAM ask() instead requires a list of 1-D arrays for discrete points;
-        # passing an ndarray there would mean continuous search bounds.
-        self.gp_evaluation_points = points
-        self.gp_discrete_points = [row for row in points]
 
     def gpcam_load_discrete_evaluation_points(self, filename):
         with open(filename, 'r') as file:
@@ -515,11 +519,51 @@ class Gp:
 
         Uses the existing observation-record format, including caller metadata.
         The optimizer must already exist. Rebuilding removes temporary pending
-        observations and resets gpiteration to the number of real observations.
+        observations and resets gp_iteration to the number of real observations.
         Callers own pending-trial bookkeeping and restoration, training, and
         persistence; callers sharing a model must also provide synchronization.
         """
         self.gpCAMstream.loc[len(self.gpCAMstream)] = result
+        self.gpcam_init_ae(just_gpcamstream=True)
+
+    def gpcam_replace_dataset(self, data_points):
+        """Replace real observations from parameter-name records and reload data.
+
+        Records contain ``parameters``, ``value``, and optional ``variance``.
+        Preserve the existing replacement defaults: absent parameters become
+        zero, and missing, None, or zero variance uses signal_estimate * 1e-6.
+        Existing stream columns are retained, with sequential iteration labels.
+        The optimizer must exist; callers own pending trials, training, status,
+        synchronization, and persistence. Errors propagate without rollback.
+
+        An empty replacement creates a data-free optimizer, preserving current
+        hyperparameters, and resets the stream and iteration count. Pending
+        trials remain the caller's responsibility.
+        """
+        self.gpCAMstream = self.gpCAMstream.iloc[0:0].copy()
+        for dp in data_points:
+            params = dp.get("parameters", {})
+            position = np.array(
+                [params.get(row.name, 0.0) for row in self.exp_par.itertuples()]
+            )
+            variance = float(dp.get("variance") or self.signal_estimate * 1e-6)
+            self.gpCAMstream.loc[len(self.gpCAMstream)] = {
+                "parameter names": self.exp_par["name"].to_list(),
+                "position": position,
+                "value": float(dp["value"]),
+                "variance": variance,
+                "mutual information": None,
+                "itlabel": len(self.gpCAMstream),
+            }
+
+        if self.gpCAMstream.empty:
+            # gpCAM cannot tell() an empty dataset. Recreate it so excluded real
+            # observations and phantoms cannot leak into subsequent suggestions.
+            if self.my_ae.x_data is None:
+                hyperparameters = self.my_ae.init_hyperparameters
+            else:
+                hyperparameters = self.my_ae.get_hyperparameters()
+            self.my_ae = self._gpcam_new_optimizer(np.array(hyperparameters, copy=True))
         self.gpcam_init_ae(just_gpcamstream=True)
 
     def gpcam_add_pending_observations(self, points):
@@ -548,6 +592,17 @@ class Gp:
             self.gpCAMstream.at[self.gpCAMstream.index[-1], f"hy{i}"] = val
         self.gpCAMstream.at[self.gpCAMstream.index[-1], 'mutual information'] = self.mutual_information_gpcam
 
+    def gpcam_refresh_outputs(self):
+        """Predict, record diagnostics on the last observation, and plot.
+
+        Requires a model with data and a nonempty real observation stream.
+        Callers own training, status, synchronization, and persistence. Errors
+        propagate so each caller retains its existing failure policy.
+        """
+        self.gpcam_prediction()
+        self.gpcam_record_diagnostics()
+        self.plot_results()
+
     def gpcam_collect_measurement(self, gpcam_initialized=False):
         """Collect one queued result using the loop's existing update policy."""
         result = self.measurement_results_queue.get()
@@ -562,7 +617,7 @@ class Gp:
         self.measurement_inprogress = [item for item in self.measurement_inprogress
                                        if not np.array_equal(item[1], result['position'])]
         # add the number of already submitted iterations back
-        self.gpiteration += len(self.measurement_inprogress)
+        self.gp_iteration += len(self.measurement_inprogress)
         progress = float(len(self.gpCAMstream)) / float(self.gpcam_iterations)
         self.task_dict['progress'] = '{:.2f}%'.format(progress * 100)
 
@@ -573,7 +628,7 @@ class Gp:
                     self.skipped_global_training = True
                 return
 
-            # retell the gpCAM optimizer the measuremnts in progress
+            # retell the gpCAM optimizer the measurements in progress
             if self.measurement_inprogress:
                 meas_points = [point[1] for point in self.measurement_inprogress]
                 self.gpcam_add_pending_observations(meas_points)
@@ -584,14 +639,60 @@ class Gp:
                 self.skipped_global_training = False
             else:
                 self.gpcam_train(method='local')
-            self.gpcam_prediction()
-
-            self.gpcam_record_diagnostics()
-            self.plot_results()
+            self.gpcam_refresh_outputs()
 
         self.results_io()
         self.iterations_inprogress_save_to_file()
         return
+
+    def gpcam_sample_initial_point(self, candidate_points=None, excluded_points=None,
+                                   max_attempts=10, resample_on_exhaustion=False):
+        """Draw an initial candidate, avoiding supplied positions if possible.
+
+        Supply excluded positions as rows. Defaults to the evaluation grid.
+        After max_attempts unsuccessful draws,
+        return the last draw, or take one extra random draw when requested.
+        Selection is best-effort: exhausted retries may return an excluded point.
+        Return the pool element unchanged; callers decide whether to copy it.
+        This does not register pending work or alter the model or iteration count.
+        """
+        if max_attempts < 1:
+            raise ValueError('Initial sampling requires at least one attempt.')
+        if candidate_points is None:
+            candidate_points = self.gp_evaluation_points
+        if excluded_points is not None:
+            excluded_points = np.asarray(excluded_points)
+        for _ in range(max_attempts):
+            point = candidate_points[np.random.randint(len(candidate_points))]
+            if (excluded_points is None or excluded_points.size == 0
+                    or not np.any(np.all(excluded_points == point, axis=1))):
+                return point
+        if resample_on_exhaustion:
+            point = candidate_points[np.random.randint(len(candidate_points))]
+        return point
+
+    def gpcam_ask_points(self, n=1, bounds=None):
+        """Ask gpCAM using discrete candidates or supplied continuous bounds.
+
+        Default continuous bounds are the axis endpoints. Explicit discrete
+        candidates take precedence and retain their list representation, which
+        gpCAM distinguishes from an ndarray of continuous bounds. Return the
+        full ask result; callers own selection, dispatch, pending observations,
+        training, and iteration bookkeeping.
+        """
+        if self.gp_discrete_points is not None:
+            input_set = self.gp_discrete_points
+        elif bounds is not None:
+            input_set = np.array(bounds)
+        else:
+            input_set = np.array([(axis[0], axis[-1]) for axis in self.axes])
+        return self.my_ae.ask(
+            input_set=input_set,
+            n=n,
+            method='global',
+            acquisition_function=self.acq_func,
+            info=True,
+        )
 
     def gpcam_optimization_loop(self):
         """
@@ -603,13 +704,13 @@ class Gp:
 
         # save and evaluate initial data set if it has been freshly calculate
         print('Checking if sufficient initial measurements.')
-        while (self.gpiteration < self.gpcam_init_dataset_size and not self.task_dict['cancelled'] and
+        while (self.gp_iteration < self.gpcam_init_dataset_size and not self.task_dict['cancelled'] and
                not self.task_dict['paused']):
             if not self.measurement_results_queue.empty():
                 self.gpcam_collect_measurement(gpcam_initialized=False)
             elif len(self.measurement_inprogress) < self.parallel_measurements:
-                print(f'Preparing initial measurement #{self.gpiteration}.')
-                if self.gpiteration == 0 and self.gp_discrete_points is not None:
+                print(f'Preparing initial measurement #{self.gp_iteration}.')
+                if self.gp_iteration == 0 and self.gp_discrete_points is not None:
                     next_point = self.gp_discrete_points[0]
                 else:
                     # Get in-progress measurement points and stream points
@@ -621,16 +722,10 @@ class Gp:
                         used_points = np.vstack((meas_points, stream_points))
                     else:
                         used_points = meas_points if meas_points is not None else stream_points
-                    # Try up to 10 times to find an unused point
-                    for _ in range(10):
-                        # pick a random point from the evaluation points, which exist whether discrete points were
-                        # given or not
-                        next_point = self.gp_evaluation_points[np.random.randint(len(self.gp_evaluation_points))]
-                        if used_points is None or not np.any(np.all(used_points == next_point, axis=1)):
-                            break
+                    next_point = self.gpcam_sample_initial_point(excluded_points=used_points)
 
-                self.work_on_iteration(next_point, self.gpiteration)
-                self.gpiteration += 1
+                self.work_on_iteration(next_point, self.gp_iteration)
+                self.gp_iteration += 1
             else:
                 # nothing to do
                 time.sleep(5)
@@ -661,7 +756,7 @@ class Gp:
             if not self.measurement_results_queue.empty():
                 self.gpcam_collect_measurement(gpcam_initialized=True)
             # can we start another measurement?
-            elif (self.gpiteration < self.gpcam_iterations and
+            elif (self.gp_iteration < self.gpcam_iterations and
                   len(self.measurement_inprogress) < self.parallel_measurements):
                 # update hyperparameters
                 print('Hyperparameters:')
@@ -671,20 +766,10 @@ class Gp:
 
                 submit_counter = 0
                 for i in range(n_max):
-                    if self.gp_discrete_points is not None:
-                        input_set = self.gp_discrete_points
-                    else:
-                        input_set = np.array([(self.axes[i][0], self.axes[i][-1]) for i in range(len(self.axes))])
-                    next_points = self.my_ae.ask(
-                        input_set=input_set,
-                        n=n_max,
-                        method='global',
-                        acquisition_function=self.acq_func,
-                        info=True,
-                    )
+                    next_points = self.gpcam_ask_points(n=n_max)
 
-                    self.work_on_iteration(next_points['x'][0], self.gpiteration)
-                    self.gpiteration += 1
+                    self.work_on_iteration(next_points['x'][0], self.gp_iteration)
+                    self.gp_iteration += 1
                     submit_counter += 1
                     # immediately block this point by updating the gp with the theoretical result
                     # will be later replaced

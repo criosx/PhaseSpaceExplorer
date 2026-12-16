@@ -53,7 +53,7 @@ class TestGpCAMCollection(unittest.TestCase):
         self.assertEqual(gp.gpCAMstream.iloc[0]['value'], 3.)
         np.testing.assert_array_equal(gp.gpCAMstream.iloc[0]['position'], [0.])
         self.assertEqual([item[2] for item in gp.measurement_inprogress], ['pending'])
-        self.assertEqual(gp.gpiteration, 2)
+        self.assertEqual(gp.gp_iteration, 2)
         self.assertEqual(gp.task_dict['progress'], '25.00%')
         args, kwargs = gp.my_ae.tell.call_args
         np.testing.assert_array_equal(args[0], [[0.]])
@@ -126,7 +126,7 @@ class TestGpCAMCollection(unittest.TestCase):
         np.testing.assert_array_equal(args[1], [.25, .75])
         np.testing.assert_array_equal(args[2], [gp.signal_estimate * 1e-7] * 2)
         self.assertEqual(kwargs, {'append': True})
-        self.assertEqual(gp.gpiteration, 3)
+        self.assertEqual(gp.gp_iteration, 3)
         gp.gpcam_train.assert_called_once_with(method='local')
 
     def test_loop_adds_temporary_observation_and_trains_after_each_dispatch(self):
@@ -135,7 +135,10 @@ class TestGpCAMCollection(unittest.TestCase):
         gp.parallel_measurements = 2
         gp.task_dict.update(cancelled=False, paused=False)
         gp.gpCAMstream.loc[0] = self.result(0.)
-        gp.my_ae.ask.side_effect = [{'x': [np.array([.5])]}, {'x': [np.array([1.])]}]
+        gp.my_ae.ask.side_effect = [
+            {'x': [np.array([.5]), np.array([.25])]},
+            {'x': [np.array([1.]), np.array([.75])]},
+        ]
         gp.iterations_inprogress_delete_file = Mock()
         events = Mock()
         events.attach_mock(gp.my_ae.ask, 'ask')
@@ -163,11 +166,14 @@ class TestGpCAMCollection(unittest.TestCase):
             'ask', 'dispatch', 'mean', 'tell', 'train'])
         self.assertEqual(gp.gpcam_train.call_args_list, [
             call(method='global'), call(method='local'), call(method='local')])
+        for item in gp.my_ae.ask.call_args_list:
+            self.assertEqual(item.kwargs['n'], 2)
+            np.testing.assert_array_equal(item.kwargs['input_set'], [[0., 1.]])
         for item, position in zip(gp.my_ae.tell.call_args_list[1:], [.5, 1.]):
             np.testing.assert_array_equal(item.args[0], [[position]])
             self.assertEqual(item.kwargs, {'append': True})
         self.assertEqual(len(gp.gpCAMstream), 1)
-        self.assertEqual(gp.gpiteration, 3)
+        self.assertEqual(gp.gp_iteration, 3)
 
     def test_deferred_global_training_is_remembered_past_its_interval(self):
         gp = self.gp

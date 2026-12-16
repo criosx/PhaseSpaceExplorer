@@ -64,7 +64,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
         # Target the final row by its index label, not by a presumed integer ID.
         gp.gpCAMstream.index = [12, 7]
         before = gp.gpCAMstream.copy(deep=True)
-        gp.gpiteration = 9
+        gp.gp_iteration = 9
 
         self.assertIsNone(gp.gpcam_record_diagnostics())
 
@@ -75,7 +75,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
         self.assertEqual(gp.gpCAMstream.at[7, 'hy1'], 2.)
         self.assertEqual(gp.gpCAMstream.at[7, 'hy2'], 40.)
         self.assertEqual(gp.gpCAMstream.at[7, 'mutual information'], .125)
-        self.assertEqual(gp.gpiteration, 9)
+        self.assertEqual(gp.gp_iteration, 9)
         self.assertEqual([c[0] for c in effects.mock_calls], ['hyperparameters'])
         gp.my_ae.tell.assert_not_called()
 
@@ -88,6 +88,57 @@ class TestGpCAMDiagnostics(unittest.TestCase):
 
         self.assertEqual(gp.gpCAMstream.at[0, 'mutual information'], .125)
         self.assertFalse(any(col.startswith('hy') for col in gp.gpCAMstream.columns))
+
+    def test_output_refresh_predicts_records_and_plots_without_training_or_saving(self):
+        gp, effects = self.make_gp()
+        gp.gpCAMstream.loc[0] = self.observation(0., 'existing')
+
+        def predict():
+            gp.mutual_information_gpcam = .75
+
+        gp.gpcam_prediction.side_effect = predict
+
+        self.assertIsNone(gp.gpcam_refresh_outputs())
+
+        self.assertEqual([c[0] for c in effects.mock_calls],
+                         ['gpcam_prediction', 'hyperparameters', 'plot_results'])
+        self.assertEqual(gp.gpCAMstream.at[0, 'mutual information'], .75)
+        self.assertEqual(gp.gpCAMstream.at[0, 'hy0'], 1.)
+        self.assertEqual(gp.task_dict['status'], 'running')
+
+    def test_training_and_each_output_failure_preserve_caller_policy_and_global_flag(self):
+        stages = ('gpcam_train', 'gpcam_prediction', 'hyperparameters', 'plot_results')
+        for cls in (Gp, broker_worker.PSEPointService):
+            for stage in stages:
+                with self.subTest(cls=cls.__name__, stage=stage):
+                    gp, effects = self.make_gp(cls)
+                    gp.gpCAMstream.loc[0] = self.observation(0., 'existing')
+                    gp.skipped_global_training = True
+                    getattr(effects, stage).side_effect = RuntimeError(stage + ' failed')
+
+                    if cls is Gp:
+                        with self.assertRaisesRegex(RuntimeError, stage + ' failed'):
+                            self.complete(gp)
+                        self.assertEqual(gp.skipped_global_training, stage == 'gpcam_train')
+                        gp.gpcam_train.assert_called_once_with(method='global')
+                        gp.results_io.assert_not_called()
+                        gp.iterations_inprogress_save_to_file.assert_not_called()
+                    else:
+                        with self.assertLogs(broker_worker.logger, level='ERROR'):
+                            self.complete(gp)
+                        # ROADMAP does not use core's deferred-global flag.
+                        self.assertTrue(gp.skipped_global_training)
+                        gp.gpcam_train.assert_called_once_with(method='local')
+                        gp.results_io.assert_called_once_with()
+                        gp.iterations_inprogress_save_to_file.assert_called_once_with()
+                        self.assertEqual(gp.task_dict['status'], 'running')
+
+                    completed_stages = stages[:stages.index(stage) + 1]
+                    self.assertEqual([c[0] for c in effects.mock_calls[:len(completed_stages)]],
+                                     list(completed_stages))
+                    for remaining in stages[stages.index(stage) + 1:]:
+                        getattr(effects, remaining).assert_not_called()
+                    self.assertEqual(len(gp.gpCAMstream), 2)
 
     def test_both_callers_record_after_prediction_and_before_plotting_and_saving(self):
         for cls in (Gp, broker_worker.PSEPointService):
@@ -130,6 +181,8 @@ class TestGpCAMDiagnostics(unittest.TestCase):
 
                 gp.my_ae.get_hyperparameters.assert_not_called()
                 gp.gpcam_train.assert_not_called()
+                gp.gpcam_prediction.assert_not_called()
+                gp.plot_results.assert_not_called()
                 self.assertFalse(any(col.startswith('hy') for col in gp.gpCAMstream.columns))
                 self.assertIsNone(gp.gpCAMstream.iloc[-1]['mutual information'])
                 gp.results_io.assert_called_once_with()

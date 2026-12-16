@@ -390,7 +390,7 @@ class PSEPointService(Gp):
                     tuple(v.tolist()) for v in self._in_flight.values()
                 )
                 # Find the next grid point not already in-flight.
-                start = self.gpiteration % len(grid)
+                start = self.gp_iteration % len(grid)
                 next_point = None
                 for offset in range(len(grid)):
                     candidate = np.array(grid[(start + offset) % len(grid)])
@@ -415,38 +415,20 @@ class PSEPointService(Gp):
                         if self.gp_discrete_points is not None
                         else self.gp_evaluation_points
                     )
-                    in_flight_set = set(
-                        tuple(v.tolist()) for v in self._in_flight.values()
-                    )
-                    next_point = None
-                    for _ in range(20):
-                        idx = np.random.randint(len(init_pool))
-                        candidate = np.array(init_pool[idx])
-                        if tuple(candidate.tolist()) not in in_flight_set:
-                            next_point = candidate
-                            break
-                    if next_point is None:
-                        next_point = np.array(
-                            init_pool[np.random.randint(len(init_pool))]
-                        )
+                    next_point = np.array(self.gpcam_sample_initial_point(
+                        candidate_points=init_pool,
+                        excluded_points=list(self._in_flight.values()),
+                        max_attempts=20,
+                        resample_on_exhaustion=True,
+                    ))
                     # No phantom-tell here: the GP is uninitialised and posterior_mean
                     # would also fail.  In-flight tracking via _in_flight is enough.
                 else:
-                    if self.gp_discrete_points is not None:
-                        input_set = self.gp_discrete_points
-                    else:
-                        input_set = np.array(
-                            [(row.lower_opt, row.upper_opt)
-                             for row in self.exp_par.itertuples()]
-                        )
-
-                    ask_result = self.my_ae.ask(
-                        input_set=input_set,
-                        n=1,
-                        method="global",
-                        acquisition_function=self.acq_func,
-                        info=True,
-                    )
+                    bounds = None
+                    if self.gp_discrete_points is None:
+                        bounds = [(row.lower_opt, row.upper_opt)
+                                  for row in self.exp_par.itertuples()]
+                    ask_result = self.gpcam_ask_points(bounds=bounds)
                     next_point = np.array(ask_result["x"][0])
                     self._phantom_tell(next_point)
 
@@ -456,7 +438,7 @@ class PSEPointService(Gp):
             }
 
             self._in_flight[trial_id] = next_point
-            self.gpiteration += 1
+            self.gp_iteration += 1
             self.iterations_inprogress_save_to_file()
 
             # Build pse_context for dm_worker trial records.
@@ -550,9 +532,7 @@ class PSEPointService(Gp):
                     method = "global" if n % train_every == 0 else "local"
                     self.task_dict["status"] = "retraining"
                     self.gpcam_train(method=method)
-                    self.gpcam_prediction()
-                    self.gpcam_record_diagnostics()
-                    self.plot_results()
+                    self.gpcam_refresh_outputs()
                 except Exception:
                     logger.exception(
                         "submit_result: training/plotting failed for trial %s (data still saved)",
@@ -629,25 +609,9 @@ class PSEPointService(Gp):
         with self._lock:
             in_flight = dict(self._in_flight)
 
-            # Rebuild gpCAMstream from the provided included set.
-            self.gpCAMstream = self.gpCAMstream.iloc[0:0].copy()
-            for dp in data_points:
-                params = dp.get("parameters", {})
-                position = np.array(
-                    [params.get(row.name, 0.0) for row in self.exp_par.itertuples()]
-                )
-                variance = float(dp.get("variance") or self.signal_estimate * 1e-6)
-                self.gpCAMstream.loc[len(self.gpCAMstream)] = {
-                    "parameter names": self.exp_par["name"].to_list(),
-                    "position": position,
-                    "value": float(dp["value"]),
-                    "variance": variance,
-                    "mutual information": None,
-                    "itlabel": len(self.gpCAMstream),
-                }
-
-            # Re-initialize GP on real data only (removes any prior phantom points).
-            self.gpcam_init_ae(just_gpcamstream=True)
+            # Dataset replacement belongs to core; pending trials and the
+            # campaign's global-training/output policy remain with this adapter.
+            self.gpcam_replace_dataset(data_points)
 
             # Restore in-flight state and rebuild phantom tells.
             self._in_flight = in_flight

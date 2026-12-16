@@ -56,15 +56,15 @@ class TestGpCAMObservations(unittest.TestCase):
                 np.testing.assert_allclose(
                     np.asarray(gp.my_ae.y_data).reshape(-1), [3., np.asarray(mean).item()])
                 self.assertEqual(len(gp.gpCAMstream), 1)
-                self.assertEqual(gp.gpiteration, 1)
-                gp.gpiteration = 20
+                self.assertEqual(gp.gp_iteration, 1)
+                gp.gp_iteration = 20
                 gp.gpcam_record_observation(self.observation(.5, 4., 'second'))
 
                 np.testing.assert_array_equal(gp.my_ae.x_data, [[0.], [.5]])
                 np.testing.assert_array_equal(np.asarray(gp.my_ae.y_data).reshape(-1), [3., 4.])
                 np.testing.assert_allclose(
                     np.asarray(gp.my_ae.noise_variances).reshape(-1), [.01, .01])
-                self.assertEqual(gp.gpiteration, 2)
+                self.assertEqual(gp.gp_iteration, 2)
                 self.assertEqual(gp.gpCAMstream['itlabel'].tolist(), ['first', 'second'])
                 self.assertEqual(gp.gpCAMstream['parameter names'].tolist(), [['x'], ['x']])
                 self.assertEqual(effects.mock_calls, [])
@@ -80,7 +80,7 @@ class TestGpCAMObservations(unittest.TestCase):
         gp.submit_result('first', 3., None)
 
         self.assertEqual(set(gp._in_flight), {'second', 'third'})
-        self.assertEqual(gp.gpiteration, 1)
+        self.assertEqual(gp.gp_iteration, 1)
         self.assertEqual(gp.task_dict['progress'], '25.00%')
         self.assertEqual(gp.gpCAMstream.iloc[0]['variance'], gp.signal_estimate * 1e-6)
         self.assertEqual(gp.gpCAMstream.iloc[0]['itlabel'], 0)
@@ -110,7 +110,7 @@ class TestGpCAMObservations(unittest.TestCase):
 
         gp.gpcam_train.assert_called_once_with(method='global')
         self.assertEqual(gp._in_flight, {})
-        self.assertEqual(gp.gpiteration, 3)
+        self.assertEqual(gp.gp_iteration, 3)
         self.assertEqual(gp.task_dict['progress'], '75.00%')
         args, kwargs = gp.my_ae.tell.call_args
         np.testing.assert_array_equal(args[0], [[0.], [.5], [1.]])
