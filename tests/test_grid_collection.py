@@ -6,7 +6,7 @@ from unittest.mock import Mock, call, patch
 
 import numpy as np
 
-from pse.gp import Gp
+from pse.gp import Gp, PendingTrial
 
 
 class TestGridCollection(unittest.TestCase):
@@ -34,10 +34,19 @@ class TestGridCollection(unittest.TestCase):
         quiet.start()
         self.addCleanup(quiet.stop)
 
-    @staticmethod
-    def result(position, value=7., variance=.125):
+    def result(self, position, value=7., variance=.125):
+        matches = [trial_id for trial_id, trial in self.gp._in_flight.items()
+                   if np.array_equal(trial.position, position)]
+        try:
+            indices = self.gp.gridsearch_nearest_indices(position)
+            if not matches:
+                matches = [trial_id for trial_id, trial in self.gp._in_flight.items()
+                           if self.gp.gridsearch_nearest_indices(trial.position) == indices]
+        except ValueError:
+            pass
+        trial_id = matches[0] if matches else self.gp.register_trial(position)
         return {'position': position, 'value': value, 'variance': variance,
-                'itlabel': 'completed', 'parameter names': ['x', 'y']}
+                'itlabel': 'completed', 'parameter names': ['x', 'y'], 'trial_id': trial_id}
 
     def test_collector_retrieves_one_result_and_delegates_unchanged(self):
         gp = self.gp
@@ -61,7 +70,10 @@ class TestGridCollection(unittest.TestCase):
         gp.results[1, 1], gp.variances[1, 1], gp.n_iter[1, 1] = 10., 1., 2
 
         for value in (11., 100.):
-            gp.measurement_in_progress = [(None, [1., .5], 'done'), (None, [0., 1.], 'pending')]
+            gp._in_flight = {
+                'done': PendingTrial(np.array([1., .5]), 'done'),
+                'pending': PendingTrial(np.array([0., 1.]), 'pending'),
+            }
             with patch('pse.gp.logger.warning') as warning:
                 self.assertIsNone(gp.gridsearch_process_measurement(
                     self.result([1.04, .48], np.array([value]), np.array([1.]))))
@@ -69,7 +81,7 @@ class TestGridCollection(unittest.TestCase):
             self.assertEqual(gp.results[1, 1], 10.5)
             self.assertEqual(gp.variances[1, 1], .5)
             self.assertEqual(gp.n_iter[1, 1], 3)
-            self.assertEqual([item[2] for item in gp.measurement_in_progress], ['pending'])
+            self.assertEqual([item.itlabel for item in gp._in_flight.values()], ['pending'])
             self.assertEqual(gp.task_dict['progress'], '66.67%')
         self.assertEqual(self.effects.mock_calls, [
             call.results_io(), call.plot_results(), call.results_io(), call.plot_results()])
@@ -93,8 +105,10 @@ class TestGridCollection(unittest.TestCase):
                 gp.variances.fill(np.nan)
                 gp.n_iter.fill(0)
                 self.effects.reset_mock()
-                gp.measurement_in_progress = [
-                    (None, [1., .5], 'done'), (None, np.array([0., 1.]), 'pending')]
+                gp._in_flight = {
+                    'done': PendingTrial(np.array([1., .5]), 'done'),
+                    'pending': PendingTrial(np.array([0., 1.]), 'pending'),
+                }
                 gp.measurement_results_queue.put(
                     self.result(np.array([1., .5]), represent(7.), represent(.125)))
                 later = self.result([0., 1.], 9.)
@@ -110,7 +124,7 @@ class TestGridCollection(unittest.TestCase):
                 counts = np.zeros((2, 3), dtype=int)
                 counts[1, 1] = 1
                 np.testing.assert_array_equal(gp.n_iter, counts)
-                self.assertEqual([item[2] for item in gp.measurement_in_progress], ['pending'])
+                self.assertEqual([item.itlabel for item in gp._in_flight.values()], ['pending'])
                 self.assertIs(gp.measurement_results_queue.get_nowait(), later)
                 self.assertTrue(gp.measurement_results_queue.empty())
                 # Existing grid progress uses the completed cell's flat index,
@@ -142,7 +156,7 @@ class TestGridCollection(unittest.TestCase):
         gp.results.fill(7.)
         gp.variances.fill(.125)
         gp.n_iter.fill(1)
-        gp.measurement_in_progress = [(None, [1., .5], 'delayed')]
+        gp._in_flight = {'delayed': PendingTrial(np.array([1., .5]), 'delayed')}
         gp.measurement_results_queue.put(self.result([1., .5]))
 
         with patch.object(gp, 'gridsearch_collect_measurement',
@@ -154,12 +168,12 @@ class TestGridCollection(unittest.TestCase):
         dispatch.assert_not_called()
         self.assertEqual(gp.results[1, 1], 7.)
         self.assertEqual(gp.n_iter[1, 1], 2)
-        self.assertEqual(gp.measurement_in_progress, [])
+        self.assertEqual(gp._in_flight, {})
         self.assertEqual(gp.task_dict['progress'], '66.67%')
 
     def test_position_outside_tolerance_does_not_save(self):
         gp = self.gp
-        gp.measurement_in_progress = [(None, [1., .56], 'pending')]
+        gp._in_flight = {'pending': PendingTrial(np.array([1., .56]), 'pending')}
         gp.measurement_results_queue.put(self.result([1., .56]))
 
         with self.assertRaises(ValueError):
@@ -168,7 +182,7 @@ class TestGridCollection(unittest.TestCase):
         self.assertTrue(np.isnan(gp.results).all())
         self.assertTrue(np.isnan(gp.variances).all())
         self.assertTrue((gp.n_iter == 0).all())
-        self.assertEqual(len(gp.measurement_in_progress), 1)
+        self.assertEqual(len(gp._in_flight), 1)
         self.assertEqual(self.effects.mock_calls, [])
 
 

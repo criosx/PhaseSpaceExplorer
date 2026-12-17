@@ -25,6 +25,7 @@ def seed_measurements(gp):
             'parameter names': ['x', 'y'], 'position': position,
             'value': float(position.sum()), 'variance': .01,
             'mutual information': None, 'itlabel': index,
+            'trial_id': str(index),
         }
 
 

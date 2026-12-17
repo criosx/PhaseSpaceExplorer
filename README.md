@@ -85,10 +85,45 @@ gp.run()
 
 `exp_par` accepts a pandas DataFrame or data convertible to one. At least one
 parameter must have `optimize=True`. Pass `resume=True` to load saved measurements
-from the same storage directory and rebuild the optimizer.
+from the same storage directory; initialization then rebuilds the optimizer.
+
+Construction loads configuration, completed observations, and pending trial
+registrations. `initialize()` is a separate, idempotent phase that creates the
+gpCAM optimizer and restores pending model state; grid mode requires no GP.
+`Gp.run()` invokes this phase during startup, after hardware initialization and
+before optimization. Core HTTP start/resume already use `run()`, so both follow
+the same ordering. `prepare_start()` provides that ordered preparation without
+entering the loop, and `Gp.create_initialized(**constructor_arguments)` constructs
+and prepares an instance in one call. The factory is inherited: it completes
+the subclass constructor, prepares hardware for an active optimizer, then calls
+the subclass's `initialize()`. The default hardware hooks return success without
+performing physical setup. This treats externally managed hardware as ready,
+so passive ROADMAP services use the inherited lifecycle without an override.
+Running a factory-created object does not initialize hardware or model
+twice. Hardware-preparation failure raises `RuntimeError`; other preparation
+errors propagate. A failed factory attempts to shut down successfully prepared
+hardware before propagating the original error.
+
+`prepare_resume(**configuration)` prepares the existing object for resume while
+retaining hardware, the live trial registry, result queue, and subclass state.
+Optional configuration uses the core constructor arguments and their saved-data
+loading behavior; without configuration, it rebuilds from the current data.
+Follow it with `run(from_pause=True)`, which consumes the preparation without
+rebuilding again. A direct `run(from_pause=True)` prepares resume itself. Core
+HTTP resume uses this explicit preparation path; HTTP fresh start still prepares
+inside its worker to retain asynchronous startup. ROADMAP HTTP unpause continues
+to retain the existing model.
+
+`initialize()` remains a model-only operation for callers managing hardware
+themselves. Data-free models are valid: creating a ready object does not remove
+the need for initial sampling or data-availability checks.
+
+Direct callers of `gpcam_optimization_loop()` must first call `initialize()`;
+the loop uses the prepared optimizer without reconstructing it. Such callers
+remain responsible for hardware and run-status lifecycle handling.
 
 For application-specific measurements, subclass `Gp` and implement
-`do_measurement()`, `gp_hardware_intitialzation()` (the existing API spelling),
+`do_measurement()`, `gp_hardware_initialization()`,
 and `gp_hardware_shutdown()`. A measurement implementation must put its completed
 entry, including `value` and `variance`, on the supplied results queue. A server
 subclass can select that GP class by overriding `pse_go()` and calling
@@ -141,10 +176,10 @@ if omitted).
 
 | Path | Contents |
 |---|---|
-| `results/gpCAMstream.pkl`, `results/gpCAMstream.json` | GP measurements and recorded per-iteration metadata |
+| `results/gpCAMstream.pkl`, `results/gpCAMstream.json` | GP measurements, trial IDs, and recorded per-iteration metadata |
 | `results/pse_grid_results.pkl`, `results/pse_grid_variances.pkl`, `results/pse_grid_iterations.pkl` | Grid weighted means, variances of those means, and retained observation counts |
 | `results/pse_grid_results.json` | JSON grid results, axes, and parameter names |
-| `results/current_iterations.pkl` | In-progress measurements; broker mode records trial IDs |
+| `results/current_iterations.pkl` | Requested positions, trial IDs, and optional storage labels for pending measurements |
 | `evaluation_points.json` | Explicitly supplied discrete candidate points, when saved by the optimizer |
 | `plots/` | Generated prediction and result plots |
 
@@ -152,6 +187,38 @@ Resume loads measurements from disk and initializes a new GP optimizer. The
 package does not write a `gp_state.pkl` snapshot of a live optimizer. Legacy
 ROADMAP hardware measurements additionally write `results/results.json` with raw
 measurements and controls.
+
+Core and ROADMAP share `Gp._in_flight`, a mapping from trial IDs to
+`PendingTrial(position, itlabel)` records. `register_trial()` creates a UUID or
+restores a supplied ID; `complete_trial()` retires only that trial. Duplicate
+restoration is idempotent when the requested position and label agree, and
+conflicting or finished IDs cannot be registered again. Multiple trials may
+share a requested position and complete independently. The stored position is
+the requested position; a completed record can contain the measured position.
+
+`work_on_iteration()` registers a core trial before starting its worker and
+puts `trial_id` in the measurement entry. Custom `do_measurement()` overrides
+must retain that field when posting results. Direct calls to
+`gpcam_process_measurement()` or `gridsearch_process_measurement()` likewise
+require a registered trial ID; unknown or already-finished results are ignored.
+Core reinitialization on resume preserves the live registry and result queue.
+On a fresh process start with `resume=True`, PSE also reads
+`results/current_iterations.pkl` before startup can overwrite it, restoring
+requested positions, IDs, and storage labels. This works even if no completed
+GP measurements have been saved yet. IDs already present in the completed GP
+stream are skipped; a missing or empty pending file is valid. An invalid pending
+snapshot fails startup without overwriting the file. `resume=False` deliberately
+starts without loading saved registrations.
+
+Restoring registrations does not recreate hardware jobs or measurement threads.
+Core needs outstanding results delivered by the experiment integration; ROADMAP
+continues accepting Protocol Studio's `notify_in_flight` replay idempotently.
+Model initialization restores pending-point placeholders before acquisition,
+using core's batch strategy or ROADMAP's sequential strategy. No placeholders
+are added until real GP observations exist.
+
+New gpCAM streams include `trial_id`, and full-dataset replacement records must
+include distinct nonempty trial IDs. Saved streams without IDs are not supported.
 
 Core and ROADMAP grid measurements use the same aggregation rule. Independent
 readings are compatible when their values differ by at most two combined

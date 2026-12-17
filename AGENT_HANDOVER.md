@@ -1,9 +1,11 @@
 # PhaseSpaceExplorer agent handover
 
 Updated: 2026-12-16. All repository paths below are relative to the project root.
-Current baseline: commit `74177e5` (`splitting pse gpcam optimization loop into
+Current baseline: commit `3b3505a` (`splitting pse gpcam optimization loop into
 separate functions that can be reused`); working tree was clean before this
-handover update. Recheck the current checkout before making changes.
+line of work. It now includes the registry migration, pending-restart recovery,
+grid-cursor, explicit-initialization, and factory/resume follow-ups; preserve uncommitted work.
+Recheck before making changes.
 
 ## Purpose and user decisions
 
@@ -115,8 +117,9 @@ The user considers this a more fundamental restructuring. Known reproductions:
    `start_gp_thread()`. A subsequent `stop_pse()` returns “already stopped” without
    shutting down the hardware retained by the paused object.
 3. Cancellation can shut down hardware while measurement threads are still active.
-   `work_on_iteration()` creates a thread but stores `(None, position, itlabel)`
-   in `measurement_inprogress`, so the thread handle is not retained for joining.
+   The shared `_in_flight` registry now stores `PendingTrial` positions/labels,
+   but still does not retain worker thread handles for joining. The registry
+   migration fixes identity tracking, not hardware ownership or shutdown.
 
 Relevant methods: `Gp.run()`, `Gp.work_on_iteration()`, optimization loops,
 `GpServer.start_gp_thread()`, `resume_pse()`, and `stop_pse()`. A future design
@@ -150,8 +153,10 @@ an independently bounded plotting grid. This was a proposal, not approved work.
 
 ## Validation and environment
 
-On 2026-12-16, **all 149 tests passed** after separating core queue retrieval
-from result processing (140 tests passed on the baseline before this patch).
+On 2026-12-16, **all 208 tests passed** after the inherited factory/resume preparation.
+Before the registry migration 148 of 149 tests passed; the stale grid fixture assigned
+`measurement_inprogress` instead of `measurement_in_progress`. It is now fixed
+and migrated to the registry along with the other core fixtures.
 Run the suite from the repository root
 using a Python environment with the core dependencies installed:
 
@@ -189,11 +194,118 @@ The user requested incremental refactoring of `Gp.gpcam_optimization_loop()`
 and the passive service's `submit_result()`, preserving each caller's scheduling,
 training, exception handling, persistence order, and local edits.
 
-Completed in this line of work (the queue/result-processing separation follows
-the baseline commit and is currently in the working tree):
+Completed in this line of work (the registry migration, pending-restart recovery,
+and grid-cursor separation follow the baseline and are in the working tree):
 
 - Extracted `gpcam_collect_measurement()` and `gridsearch_collect_measurement()`
   from their loop closures into methods on `Gp`.
+- Migrated core `measurement_in_progress` and ROADMAP's position-only map into
+  parent-owned `Gp._in_flight: dict[str, PendingTrial]`. `PendingTrial` retains
+  requested `position` and optional `itlabel`. `register_trial()` copies the
+  position, creates a UUID or restores a supplied ID, permits matching duplicate
+  restores, and rejects conflicting/finished/observed IDs. `complete_trial()`
+  retires only that identity. Core and ROADMAP now ignore unknown/duplicate
+  results and complete same-position trials independently. Core processors
+  require registered trial IDs; there is no coordinate-based completion fallback.
+- Core dispatch registers before starting a worker, includes `trial_id` in its
+  entry, copies the requested position for the worker, and rolls back registration
+  when thread construction/start fails. Measurement overrides must preserve the
+  ID when returning an entry. The current legacy ROADMAP implementations do so.
+- New gpCAM streams include `trial_id`. ROADMAP submission preserves it; dataset
+  replacement requires distinct nonempty IDs and preserves supplied identities.
+  Per explicit user instruction, no compatibility migration for streams without
+  IDs was implemented. Such streams are not supported.
+- Pending-file serialization is shared in `Gp`; the ROADMAP override was removed.
+  `current_iterations.pkl` contains requested parameter columns, `trial_id`, and
+  `storage label`, including a stable schema when empty. Live registry, finished
+  IDs, and queue survive same-object core reinitialization on resume. Grid
+  cancellation now avoids GP-only rebuilding.
+- Fresh `Gp` objects requested with `resume=True` restore pending registrations
+  from `current_iterations.pkl` after loading completed observations. The original
+  resume request is retained even when no GP stream exists, supporting runs with
+  only outstanding trials. Same-object resume keeps live state rather than
+  rereading potentially stale snapshots. `resume=False` does not load the file.
+  The loader merges idempotently, retains labels, skips completed GP IDs, and
+  rolls back live registry changes if loading fails. Missing/empty files are
+  valid; invalid snapshots fail startup before any pending-file overwrite.
+- `Gp.initialize()` creates the optimizer, counts dispatched work, and adds
+  batch placeholders. ROADMAP overrides initialization to validate candidates,
+  create the optimizer, and add sequential placeholders without counting pending
+  trials. Both `_gpcam_restore_pending_model()` and
+  `gpcam_initialize_with_pending()` have been folded into these implementations.
+  The lifecycle now calls shared initialization before entering the loop.
+  This initialization remains
+  necessary: loading registry records alone cannot restore a newly created GP's
+  placeholders. ROADMAP initializes this state before publishing readiness or
+  writing its startup snapshot. Protocol Studio replay stays idempotent.
+  Neither registry loading nor model restoration restarts hardware jobs/threads.
+  Ten restart regressions cover broker startup before file overwrite/readiness,
+  replay, pending-only runs, grid results, core initialization, fresh starts,
+  stale/completed IDs, invalid snapshots, and preservation of live resume state.
+- ROADMAP grid traversal now uses a private `_grid_cursor`, incremented only
+  after a grid trial registers successfully. `request_point()` no longer reads
+  or increments `gp_iteration`; that counter has no behavioral role in passive
+  gpCAM mode. Inherited model reloads can still assign it, but its incidental
+  value is not a point-service policy to preserve. Core and legacy ROADMAP's
+  active-loop accounting remain unchanged. Grid skip/wrap/all-pending fallback,
+  cursor reset on restart, and revisiting completed cells are intentionally
+  unchanged. Six regressions cover traversal, skips, cancellations/results,
+  registration failure, counter independence, and restart behavior. Existing
+  ROADMAP request tests now assert meaningful registry/output behavior instead
+  of obsolete GP-counter increments.
+- Added shared explicit `Gp.initialize()`, with `_initialized=False` on every
+  constructor/configuration reinitialization. It is idempotent, marks readiness
+  only after success, restores real and pending model state for gpCAM, and does
+  no model work for grid. ROADMAP prepares/validates candidates and uses the
+  shared `gpcam_init_ae()` helper with its own pending-restoration policy;
+  repeated service initialization does not rebuild.
+- Core `Gp.run()` uses ordered startup/resume preparation before the loop.
+  Existing direct-run model errors still propagate at the same hardware
+  lifecycle boundary; broader deferred cleanup problems have not been changed.
+  ROADMAP HTTP unpause retains its model.
+- `gpcam_optimization_loop()` no longer creates/replaces the optimizer and
+  requires explicit initialization. Direct loop callers/tests now initialize
+  first; the obsolete standalone wrapper also does so before calling the loop.
+  Low-level `gpcam_init_ae()` remains a data/model helper; use `initialize()`
+  to establish readiness for execution.
+  Thirteen new regressions cover phase separation, idempotence, startup/resume
+  order, HTTP lifecycle, pending state, failure/retry, candidate validation,
+  grid mode, and optimizer identity. The passive unpause regression also checks
+  that its optimizer is preserved.
+- Added inherited `Gp.create_initialized(**kwargs)`: complete `cls` construction,
+  call `prepare_start()`, and return only after success. `prepare_start()` calls
+  the overridable `prepare_start_hardware()` hook before virtual `initialize()`.
+  The default core hardware hooks return success without physical setup;
+  passive PSEPointService inherits this lifecycle and treats externally managed
+  hardware as ready (`_hardware_prepared=True`). No passive hardware override
+  is needed; Protocol Studio retains experiment ownership. Active subclasses
+  override the core hardware hooks to perform physical setup and shutdown.
+  `_hardware_prepared` prevents duplicate hardware startup when a factory-created
+  object subsequently runs, survives base reconfiguration on resume, and is
+  cleared after successful run/server shutdown. Factory errors attempt cleanup
+  of successfully prepared hardware without masking the original model error;
+  this is not a general fix for the historical hardware-lifecycle issue 3.
+- Added `prepare_resume(**configuration)` on the retained object. With config it
+  uses the same base-constructor configuration path formerly in GpServer, then
+  invokes subclass `initialize()` without restarting hardware. Without config it
+  rebuilds from current memory. Registry, queue, hardware state, and subclass
+  fields survive. `_resume_prepared` prevents a second model initialization in
+  `run(from_pause=True)` and is consumed by that run. Direct resume still prepares
+  itself when needed. The core HTTP server calls `prepare_resume()` explicitly;
+  fresh HTTP startup stays asynchronous using `run()`/`prepare_start()` in its
+  worker rather than starting hardware inside the Flask request.
+- ROADMAP HTTP and broker startup use the inherited factory. Broker construction
+  and initialization now both run in asyncio.to_thread and both error paths are
+  caught before publishing readiness. The constructor accepts campaign_id before
+  initialization. Base reconfiguration resolves point-service acquisition names
+  again during initialize(). Readiness/data-availability guards remain because
+  raw construction is still supported and an initialized GP may have no data.
+  Fourteen factory/resume regressions cover inheritance, hardware ordering,
+  passive/grid behavior, cleanup, retained-object resume, thread offloading,
+  constructor errors, and the core server's explicit preparation path.
+- Sixteen new registry regression tests cover dispatch, startup rollback,
+  cancellation, same-position and out-of-order results, duplicates, restoration,
+  resume, stream/file identity, dataset replacement, and shared persistence.
 - Separated those collectors into single-result queue wrappers and direct core
   processors: `gpcam_process_measurement(result, gpcam_initialized=False,
   has_pending_results=None)` and `gridsearch_process_measurement(result)`.
@@ -201,7 +313,8 @@ the baseline commit and is currently in the working tree):
   propagation; they do not retrieve or inspect queues. The GP wrapper supplies a
   callback to check pending results after recording/bookkeeping, preserving the
   timing of training deferral even if another result arrives during processing.
-  Direct GP callers can omit that callback to process without deferral.
+  Direct GP callers can omit that callback to process without deferral, but must
+  now register the trial and include its ID in the result.
   ROADMAP keeps its own result-processing policy and still uses shared numerical
   helpers rather than these core-policy processors. Nine regression tests cover
   delegation, direct processing, callback timing, deferral, and failure behavior.
@@ -285,13 +398,16 @@ Remaining behavior differences are intentional until separately agreed:
   failures; ROADMAP logs them, restores status, and saves the observation.
 - Core grid progress reflects the completed cell's traversal index; ROADMAP
   counts populated cells. Neither is a shared definition of repeat completion.
-- Core and ROADMAP use different pending-trial identifiers and save/plot order.
+- Core and ROADMAP now share pending-trial identity, but retain their different
+  save/plot order and training policies.
 - `PSEPointService.retrain()` replaces its dataset, restores phantoms, globally
   trains, predicts, and plots, but does not record last-row diagnostics. Preserve
   that distinction during an extraction of the submission output sequence.
-- `gpcam_init_ae(just_gpcamstream=True)` alone still does not clear an optimizer
-  for an empty stream. Dataset replacement now handles that explicitly before
-  reloading; do not remove this reset. gpCAM rejects tell() with empty arrays.
+- `gpcam_init_ae(just_gpcamstream=True)` now owns empty-stream clearing:
+  recreate a data-free optimizer with a copy of current hyperparameters, leaving
+  bounds and pending registrations unchanged. Dataset replacement delegates to
+  this refresh without its own reset. Full initialization builds only once.
+  gpCAM rejects tell() with empty arrays.
   Malformed replacement records can still leave a partially replaced stream,
   as before; the replacement helper does not add rollback.
 
@@ -314,8 +430,31 @@ empty replacement so gpCAM also loses its old data. That fix is complete while
 preserving the remaining behavior. Item 5 was then separately authorized and
 completed while retaining each caller's sampling and acquisition policies.
 Item 2 was then authorized and completed with behavior-preserving tests.
-All 149 tests pass and `git diff --check` is clean. Only continuation item 1
-(progress semantics) remains unimplemented from this plan.
+The user then authorized a shared PendingTrial registry in Gp, removing the core
+pending list and storing trial IDs in streams, with no old-stream compatibility.
+That migration is complete. The user then requested automatic pending-file
+recovery before startup overwrites the file, retaining idempotent Protocol Studio
+replay. That follow-up is complete. The user then authorized a dedicated ROADMAP
+grid cursor and removal of the passive service's GP-counter increment, preserving
+all other behavior. That cleanup is complete. The user then requested a shared
+explicit initialization phase and moving initialization from the optimization
+loop into startup/resume. That change is complete. The inherited ready-instance
+factory and explicit retained-object resume preparation were then authorized
+and implemented, retaining hardware-before-model order and data checks.
+The pending-restoration helper was subsequently folded into
+`gpcam_initialize_with_pending()`, with two regressions covering core batch
+restoration, ROADMAP sequential restoration, iteration counts, and empty-data
+guards. `gpcam_initialize_with_pending()` was then folded into core/service
+`initialize()`, preserving their distinct policies and updating regression tests
+to check model construction, restoration, and idempotence through that phase.
+Empty-stream optimizer clearing was then moved from `gpcam_replace_dataset()`
+into `gpcam_init_ae(just_gpcamstream=True)`. Two added regressions cover direct
+empty refreshes with/without existing data and single-build full initialization.
+The optimizer-construction helper was also inlined into `gpcam_init_ae()`;
+fresh initialization and empty-stream resets retain the same constructor settings.
+The single-build regression now observes `GPOptimizer` construction directly.
+All 212 tests pass and `git diff --check` is clean.
+Only continuation item 1 (progress semantics) remains unimplemented from this plan.
 The historical hardware-lifecycle issue 3 above remains deferred.
 
 ## Context to read next

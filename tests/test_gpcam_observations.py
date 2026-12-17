@@ -6,7 +6,7 @@ from unittest.mock import Mock, call
 
 import numpy as np
 
-from pse.gp import Gp
+from pse.gp import Gp, PendingTrial
 from roadmap_test_support import load_broker_worker
 
 
@@ -40,7 +40,7 @@ class TestGpCAMObservations(unittest.TestCase):
     def observation(position, value, label):
         return {'parameter names': ['x'], 'position': np.array([position]),
                 'value': value, 'variance': .01, 'mutual information': None,
-                'itlabel': label}
+                'itlabel': label, 'trial_id': str(label)}
 
     def test_shared_recording_replaces_phantoms_with_all_real_data(self):
         for cls in (Gp, broker_worker.PSEPointService):
@@ -71,8 +71,11 @@ class TestGpCAMObservations(unittest.TestCase):
 
     def test_roadmap_restores_pending_points_and_keeps_training_threshold_and_schedule(self):
         gp, effects = self.make_gp(broker_worker.PSEPointService)
-        gp._in_flight = {'first': np.array([0.]), 'second': np.array([.5]),
-                         'third': np.array([1.])}
+        gp._in_flight = {
+            'first': PendingTrial(np.array([0.])),
+            'second': PendingTrial(np.array([.5])),
+            'third': PendingTrial(np.array([1.])),
+        }
 
         # Even with a result queued locally, broker submissions retain their
         # own policy rather than adopting the core collector's queue deferral.
@@ -121,7 +124,7 @@ class TestGpCAMObservations(unittest.TestCase):
     def test_roadmap_training_failure_still_saves_observation_and_restores_status(self):
         gp, effects = self.make_gp(broker_worker.PSEPointService)
         gp.gpCAMstream.loc[0] = self.observation(0., 3., 'existing')
-        gp._in_flight = {'trial': np.array([.5])}
+        gp._in_flight = {'trial': PendingTrial(np.array([.5]))}
         gp.gpcam_train.side_effect = RuntimeError('training failed')
 
         with self.assertLogs(broker_worker.logger, level='ERROR'):
@@ -139,7 +142,7 @@ class TestGpCAMObservations(unittest.TestCase):
         gp, _ = self.make_gp(broker_worker.PSEPointService)
         gp.train_global_every = 0
         gp.gpCAMstream.loc[0] = self.observation(0., 3., 'existing')
-        gp._in_flight = {'trial': np.array([.5])}
+        gp._in_flight = {'trial': PendingTrial(np.array([.5]))}
 
         gp.submit_result('trial', 4., .02)
 

@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from pse.gp import Gp
+from pse.gp import Gp, PendingTrial
 from roadmap_test_support import load_broker_worker
 
 
@@ -106,10 +106,12 @@ class TestGridMatchingIntegration(unittest.TestCase):
 
     def test_core_maps_measured_position_and_clears_requested_pending_position(self):
         gp = self.make_gp(Gp)
-        gp.measurement_inprogress = [(None, [1., .5], 'completed'),
-                                     (None, [0., 1.], 'pending')]
+        gp._in_flight = {
+            'completed': PendingTrial(np.array([1., .5]), 'completed'),
+            'pending': PendingTrial(np.array([0., 1.]), 'pending'),
+        }
         gp.measurement_results_queue.put({
-            'position': [1.04, .48], 'value': 7., 'variance': .125})
+            'position': [1.04, .48], 'value': 7., 'variance': .125, 'trial_id': 'completed'})
 
         with patch('builtins.print'):
             gp.gridsearch_collect_measurement()
@@ -117,12 +119,12 @@ class TestGridMatchingIntegration(unittest.TestCase):
         self.assertEqual(gp.results[1, 1], 7.)
         self.assertEqual(gp.variances[1, 1], .125)
         self.assertEqual(gp.n_iter[1, 1], 1)
-        self.assertEqual([item[2] for item in gp.measurement_inprogress], ['pending'])
+        self.assertEqual([item.itlabel for item in gp._in_flight.values()], ['pending'])
         self.assertEqual(gp.task_dict['progress'], '66.67%')
 
     def test_roadmap_uses_same_matching_for_stored_trial_position(self):
         gp = self.make_gp(broker_worker.PSEPointService)
-        gp._in_flight['trial'] = np.array([1.04, .48])
+        gp._in_flight['trial'] = PendingTrial(np.array([1.04, .48]))
 
         gp.submit_result('trial', 7., .125)
 
@@ -134,7 +136,7 @@ class TestGridMatchingIntegration(unittest.TestCase):
 
     def test_roadmap_rejects_distant_trial_position_without_updating_grid(self):
         gp = self.make_gp(broker_worker.PSEPointService)
-        gp._in_flight['trial'] = np.array([1., .56])
+        gp._in_flight['trial'] = PendingTrial(np.array([1., .56]))
 
         with self.assertLogs(broker_worker.logger, level='WARNING'):
             gp.submit_result('trial', 7., .125)

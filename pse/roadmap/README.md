@@ -39,7 +39,7 @@ Payloads below describe the current handlers in `broker_worker.py`.
 | `command.pse.configure` | `parameter_space`, `campaign_id`, optional optimizer settings | Construct and initialize the service |
 | `command.pse.request_point` | Optional `campaign_id`, `channel`, and caller context | Suggest a point and echo caller context |
 | `command.pse.submit_result` | `trial_id`, `value`, optional `variance` | Incorporate a completed scalar measurement |
-| `command.pse.submit_result` | `full_dataset: true`, `data_points` | Rebuild from records containing `parameters`, `value`, and optional `variance` |
+| `command.pse.submit_result` | `full_dataset: true`, `data_points` | Rebuild from records containing `trial_id`, `parameters`, `value`, and optional `variance` |
 | `command.pse.cancel_trial` | `trial_id` | Remove an in-flight trial without a measurement update |
 | `command.pse.notify_in_flight` | `trial_id`, `parameters` | Restore one in-flight trial after restart |
 | `command.pse.stop_campaign` | Optional `campaign_id`, `final_status` | Deregister the service and finalize saved results/plots |
@@ -84,6 +84,19 @@ The current handlers publish:
 The module includes a `publish_telemetry()` helper, but does not automatically
 emit every exploration event listed in older migration plans.
 
+Pending trials use the parent's `PendingTrial` records and shared persistence.
+Each submitted GP result keeps its trial ID in the saved stream. Replayed
+`notify_in_flight` commands preserve an existing registration when its requested
+position agrees; conflicting or completed IDs are rejected. Repeated result
+delivery does not record a measurement twice. Full-dataset replacement preserves
+the supplied IDs and requires a distinct nonempty `trial_id` for every record.
+
+Grid traversal uses its own `_grid_cursor`, advancing once per registered grid
+suggestion. It skips pending positions, wraps around, and retains the existing
+fallback when every point is pending. The cursor is not persisted: it starts at
+zero after restart and may revisit completed cells. gpCAM suggestions do not
+read or increment the active core loop's `gp_iteration` counter.
+
 ### HTTP and pause/resume
 
 `BrokerGpServer` provides the core route names plus `GET /get_info`. HTTP
@@ -102,10 +115,35 @@ Both status endpoints report `paused` until resumed. A second HTTP start is
 rejected while the service is running or paused.
 
 Measurements and in-flight trials use the core saved-data paths documented in
-the [main README](../../README.md#saved-data). Restore in-flight trials using
-`notify_in_flight` after configuring the restarted service. The service uses
-placeholder GP observations for outstanding suggestions once real training data
-exists, and replaces them as measurements arrive.
+the [main README](../../README.md#saved-data). With `resume: true`, startup loads
+`current_iterations.pkl` before rewriting it and restores the pending registry
+and GP placeholders before publishing `pse.ready`. Pending trials can be recovered
+even when no completed measurements have been saved yet. Protocol Studio can
+still replay `notify_in_flight`: matching IDs and positions remain idempotent,
+without duplicate placeholders. Results for recovered IDs can be accepted before
+replay arrives. Missing snapshots are valid; malformed snapshots fail startup
+without being overwritten. Explicit `resume: false` ignores saved registrations.
+
+The service uses placeholder GP observations for outstanding suggestions once
+real training data exists, and replaces them as measurements arrive. Restoring
+PSE state does not restart physical experiments controlled by Protocol Studio.
+
+ROADMAP's `initialize()` prepares and validates its candidate space, then uses
+the core model-building helper and restores pending placeholders sequentially,
+without adjusting the core loop's iteration counter. Core `Gp.initialize()`
+restores pending placeholders in a batch and counts dispatched trials.
+Repeated initialization is idempotent. HTTP unpause retains that
+model; reconfiguration/restart constructs and initializes a new service.
+
+Both HTTP and broker startup use inherited `PSEPointService.create_initialized()`.
+Protocol Studio retains experiment ownership. The service uses the inherited
+lifecycle: the core's default hardware hooks return success without physical
+setup, treating externally managed hardware as ready. No service-specific
+hardware override is needed. Broker construction, disk recovery, and
+initialization run together
+in `asyncio.to_thread`, with construction and model errors handled before service
+registration or readiness publication. `campaign_id` can be supplied to the
+constructor/factory so it is present during initialization.
 
 ## Legacy liquid-handler integration
 

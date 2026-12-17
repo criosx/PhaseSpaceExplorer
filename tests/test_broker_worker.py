@@ -56,7 +56,8 @@ def make_service() -> PSEPointService:
     service._lock = threading.Lock()
     service._paused = False
     service._in_flight: dict = {}
-    service.gp_iteration = 0
+    service._finished_trial_ids = set()
+    service._grid_cursor = 0
     service.exp_par = EXP_PAR
     service.acq_func = MagicMock()
     service.gp_discrete_points = [[0.1, 0.0], [0.2, 0.1], [0.3, 0.2]]
@@ -117,10 +118,11 @@ class TestRequestPoint(unittest.TestCase):
         trial_id, _, _ctx = service.request_point()
         assert trial_id in service._in_flight
 
-    def test_increments_gp_iteration(self):
+    def test_gp_request_leaves_grid_cursor_untouched(self):
         service = make_service()
+        service._grid_cursor = 7
         service.request_point()
-        assert service.gp_iteration == 1
+        assert service._grid_cursor == 7
 
     def test_phantom_tell_called(self):
         service = make_service()
@@ -221,7 +223,7 @@ class TestNotifyInFlight(unittest.TestCase):
     def test_position_matches_params(self):
         service = make_service()
         service.notify_in_flight("t1", {"DOPC": 0.2, "DPPC": 0.1})
-        pos = service._in_flight["t1"]
+        pos = service._in_flight["t1"].position
         np.testing.assert_array_almost_equal(pos, [0.2, 0.1])
 
     def test_rebuilds_phantom_tells(self):

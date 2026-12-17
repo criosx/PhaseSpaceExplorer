@@ -5,14 +5,14 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
-from pse.gp import Gp
+from pse.gp import Gp, PendingTrial, GPOptimizer
 from roadmap_test_support import load_broker_worker
 
 
 broker_worker = load_broker_worker()
 DATA = [
-    {'parameters': {'y': 1., 'x': 0.}, 'value': 3., 'variance': .01},
-    {'parameters': {'x': 1., 'y': 0.}, 'value': 4., 'variance': .02},
+    {'parameters': {'y': 1., 'x': 0.}, 'value': 3., 'variance': .01, 'trial_id': 'first'},
+    {'parameters': {'x': 1., 'y': 0.}, 'value': 4., 'variance': .02, 'trial_id': 'second'},
 ]
 
 
@@ -46,10 +46,11 @@ class TestGpCAMDataset(unittest.TestCase):
         gp.gpcam_record_observation({
             'parameter names': ['x', 'y'], 'position': np.array([0., 0.]),
             'value': 99., 'variance': .1, 'mutual information': 5., 'itlabel': 'old',
+            'trial_id': 'old',
         })
         gp.gpCAMstream['hy0'] = 8.
         gp.gpcam_add_pending_observations([[1., 1.]])
-        gp.measurement_in_progress = [(None, [1., 1.], 'pending')]
+        gp._in_flight = {'pending': PendingTrial(np.array([1., 1.]), 'pending')}
         optimizer = gp.my_ae
 
         self.assertIsNone(gp.gpcam_replace_dataset(DATA))
@@ -63,17 +64,18 @@ class TestGpCAMDataset(unittest.TestCase):
         self.assertEqual(gp.gpCAMstream['itlabel'].tolist(), [0, 1])
         self.assertTrue(gp.gpCAMstream['hy0'].isna().all())
         self.assertTrue(gp.gpCAMstream['mutual information'].isna().all())
-        self.assertEqual(gp.measurement_in_progress, [(None, [1., 1.], 'pending')])
+        np.testing.assert_array_equal(gp._in_flight['pending'].position, [1., 1.])
+        self.assertEqual(gp._in_flight['pending'].itlabel, 'pending')
         self.assertEqual(effects.mock_calls, [])
 
     def test_replacement_preserves_defaults_and_reloads_only_once(self):
         gp, effects = self.make_gp()
         gp.gp_iteration = 20
         points = [
-            {'parameters': {'y': 1., 'ignored': 9.}, 'value': '3'},
-            {'value': 4, 'variance': None},
-            {'parameters': {'x': .5}, 'value': 5, 'variance': 0.},
-            {'parameters': {'x': 1.}, 'value': 6, 'variance': '.25'},
+            {'parameters': {'y': 1., 'ignored': 9.}, 'value': '3', 'trial_id': 'data-73'},
+            {'value': 4, 'variance': None, 'trial_id': 'fourth'},
+            {'parameters': {'x': .5}, 'value': 5, 'variance': 0., 'trial_id': 'data-75'},
+            {'parameters': {'x': 1.}, 'value': 6, 'variance': '.25', 'trial_id': 'data-76'},
         ]
 
         gp.gpcam_replace_dataset(points)
@@ -128,6 +130,44 @@ class TestGpCAMDataset(unittest.TestCase):
         np.testing.assert_array_equal(gp.my_ae.get_hyperparameters(), hyperparameters)
         self.assertEqual(gp.gp_iteration, 1)
 
+    def test_empty_stream_refresh_clears_optimizer_and_preserves_hyperparameters(self):
+        for with_data in (False, True):
+            with self.subTest(with_data=with_data):
+                gp, _ = self.make_gp()
+                gp.gpcam_init_ae()
+                hyperparameters = np.array([2., .4, .6])
+                if with_data:
+                    gp.gpcam_replace_dataset(DATA)
+                    gp.gpcam_add_pending_observations([[1., 1.]])
+                    gp.my_ae.set_hyperparameters(hyperparameters)
+                else:
+                    gp.my_ae.init_hyperparameters = hyperparameters.copy()
+                optimizer = gp.my_ae
+                bounds = gp.hyper_bounds.copy()
+                gp.register_trial([1., 1.], trial_id='pending')
+                gp.gpCAMstream = gp.gpCAMstream.iloc[0:0].copy()
+                gp.gp_iteration = 10
+
+                with patch.object(optimizer, 'tell', side_effect=AssertionError('empty tell')):
+                    gp.gpcam_init_ae(just_gpcamstream=True)
+
+                self.assertIsNot(gp.my_ae, optimizer)
+                self.assertIsNone(gp.my_ae.x_data)
+                self.assertIsNone(gp.my_ae.y_data)
+                self.assertIsNone(gp.my_ae.noise_variances)
+                np.testing.assert_array_equal(gp.my_ae.init_hyperparameters, hyperparameters)
+                np.testing.assert_array_equal(gp.hyper_bounds, bounds)
+                self.assertEqual(gp.gp_iteration, 0)
+                self.assertEqual(list(gp._in_flight), ['pending'])
+
+    def test_full_initialization_with_empty_stream_creates_optimizer_only_once(self):
+        gp, _ = self.make_gp()
+        with patch('pse.gp.GPOptimizer', wraps=GPOptimizer) as build:
+            gp.gpcam_init_ae()
+        build.assert_called_once()
+        self.assertIsNone(gp.my_ae.x_data)
+        self.assertEqual(gp.gp_iteration, 0)
+
     def test_malformed_record_preserves_partial_replacement_without_reloading(self):
         gp, effects = self.make_gp()
         gp.gpcam_replace_dataset(DATA)
@@ -144,7 +184,7 @@ class TestGpCAMDataset(unittest.TestCase):
     def test_roadmap_restores_phantoms_then_globally_trains_predicts_and_saves(self):
         gp, effects = self.make_gp(broker_worker.PSEPointService)
         pending = {'a': np.array([.25, .5]), 'b': np.array([.5, .25])}
-        gp._in_flight = pending.copy()
+        gp._in_flight = {key: PendingTrial(position) for key, position in pending.items()}
 
         def train(method):
             self.assertEqual(gp.task_dict['status'], 'retraining')
@@ -162,7 +202,7 @@ class TestGpCAMDataset(unittest.TestCase):
         self.assertEqual(gp.gp_iteration, 2)
         self.assertEqual(set(gp._in_flight), set(pending))
         for name in pending:
-            np.testing.assert_array_equal(gp._in_flight[name], pending[name])
+            np.testing.assert_array_equal(gp._in_flight[name].position, pending[name])
         self.assertEqual(gp.my_ae.tell.call_args_list[0].kwargs, {'append': False})
         for item, position in zip(gp.my_ae.tell.call_args_list[1:], pending.values()):
             np.testing.assert_array_equal(item.args[0], [position])
@@ -173,7 +213,7 @@ class TestGpCAMDataset(unittest.TestCase):
         for points in (DATA[:1], []):
             with self.subTest(points=points):
                 gp, _ = self.make_gp(broker_worker.PSEPointService)
-                gp._in_flight = {'pending': np.array([.5, .5])}
+                gp._in_flight = {'pending': PendingTrial(np.array([.5, .5]))}
                 if not points:
                     gp.gpcam_init_ae()
 
@@ -196,8 +236,8 @@ class TestGpCAMDataset(unittest.TestCase):
         gp, _ = self.make_gp(broker_worker.PSEPointService)
         gp.gpcam_init_ae()
         gp.gpcam_replace_dataset(DATA)
-        gp._in_flight = {'a': np.array([.25, .5]), 'b': np.array([.5, .25])}
-        gp.gpcam_add_pending_observations(list(gp._in_flight.values()))
+        gp._in_flight = {'a': PendingTrial(np.array([.25, .5])), 'b': PendingTrial(np.array([.5, .25]))}
+        gp.gpcam_add_pending_observations([trial.position for trial in gp._in_flight.values()])
 
         gp.retrain([])
 
@@ -237,7 +277,8 @@ class TestGpCAMDataset(unittest.TestCase):
         self.assertEqual(set(parameters), {'x', 'y'})
         self.assertEqual(context['training_set_size'], 0)
         self.assertIsNone(gp.my_ae.x_data)
-        self.assertEqual(gp.gp_iteration, 1)
+        np.testing.assert_array_equal(gp._in_flight[trial_id].position,
+                                      [parameters['x'], parameters['y']])
 
     def test_roadmap_training_and_output_failures_restore_status_and_save(self):
         for stage in ('gpcam_train', 'gpcam_prediction', 'plot_results'):
@@ -267,7 +308,7 @@ class TestGpCAMDataset(unittest.TestCase):
 
     def test_roadmap_reload_failure_propagates_without_training_or_saving(self):
         gp, effects = self.make_gp(broker_worker.PSEPointService)
-        gp._in_flight = {'pending': np.array([.5, .5])}
+        gp._in_flight = {'pending': PendingTrial(np.array([.5, .5]))}
         gp.my_ae.tell.side_effect = RuntimeError('reload failed')
 
         with self.assertRaisesRegex(RuntimeError, 'reload failed'):

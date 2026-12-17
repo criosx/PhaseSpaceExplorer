@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from pse.gp import Gp
+from pse.gp import Gp, PendingTrial
 from roadmap_test_support import load_broker_worker
 
 
@@ -127,13 +127,13 @@ class TestGridAggregationIntegration(unittest.TestCase):
                 for n, value in enumerate((1., 1.2, 10., 1.1)):
                     with patch('builtins.print'), patch('pse.gp.logger.warning') as warning:
                         if cls is Gp:
-                            gp.measurement_in_progress = [(None, [0.], 'trial')]
+                            gp._in_flight = {'trial': PendingTrial(np.array([0.]), 'trial')}
                             gp.measurement_results_queue.put({
-                                'position': [0.], 'value': value, 'variance': .01})
+                                'position': [0.], 'value': value, 'variance': .01, 'trial_id': 'trial'})
                             gp.gridsearch_collect_measurement()
-                            self.assertEqual(gp.measurement_in_progress, [])
+                            self.assertEqual(gp._in_flight, {})
                         else:
-                            gp._in_flight['trial'] = np.array([0.])
+                            gp._in_flight['trial'] = PendingTrial(np.array([0.]))
                             gp.submit_result('trial', value, .01)
                             self.assertEqual(gp._in_flight, {})
                         self.assertEqual(warning.call_count, int(n == 2))

@@ -53,7 +53,7 @@ class TestGridSearch(unittest.TestCase):
                 np.testing.assert_allclose(gp.variances, np.full((2, 3), .0625))
                 np.testing.assert_array_equal(gp.n_iter, np.full((2, 3), 2))
                 self.assertEqual(measurement.call_count, 12)
-                self.assertEqual(gp.measurement_in_progress, [])
+                self.assertEqual(gp._in_flight, {})
                 self.assertTrue(gp.measurement_results_queue.empty())
                 self.assertEqual(gp.task_dict['status'], 'idle')
                 shutdown.assert_called_once_with()

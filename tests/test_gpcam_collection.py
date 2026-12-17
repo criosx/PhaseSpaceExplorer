@@ -6,7 +6,7 @@ from unittest.mock import Mock, call, patch
 
 import numpy as np
 
-from pse.gp import Gp
+from pse.gp import Gp, PendingTrial
 
 
 class TestGpCAMCollection(unittest.TestCase):
@@ -35,9 +35,12 @@ class TestGpCAMCollection(unittest.TestCase):
         self.addCleanup(quiet.stop)
 
     def result(self, position, value=3.):
+        matches = [trial_id for trial_id, trial in self.gp._in_flight.items()
+                   if np.array_equal(trial.position, [position])]
+        trial_id = matches[0] if matches else self.gp.register_trial([position])
         return {'parameter names': ['x'], 'position': np.array([position]),
                 'value': value, 'variance': .01, 'mutual information': None,
-                'itlabel': len(self.gp.gpCAMstream)}
+                'itlabel': len(self.gp.gpCAMstream), 'trial_id': trial_id}
 
     def test_collector_retrieves_one_result_and_forwards_phase_and_pending_check(self):
         gp = self.gp
@@ -64,14 +67,18 @@ class TestGpCAMCollection(unittest.TestCase):
         gp.measurement_results_queue = Mock()
         gp.measurement_results_queue.get.side_effect = AssertionError('must not retrieve')
         gp.measurement_results_queue.empty.side_effect = AssertionError('must not inspect queue')
-        gp.measurement_in_progress = [(None, np.array([0.]), 'done'),
-                                      (None, np.array([1.]), 'pending')]
+        gp._in_flight = {
+            'done': PendingTrial(np.array([0.]), 'done'),
+            'pending': PendingTrial(np.array([1.]), 'pending'),
+        }
+        result = self.result(0.)
+        gp.measurement_results_queue.put(result)
 
         self.assertIsNone(gp.gpcam_process_measurement(self.result(0.), gpcam_initialized=True))
 
         self.assertEqual(len(gp.gpCAMstream), 1)
         self.assertEqual(gp.gpCAMstream.iloc[0]['value'], 3.)
-        self.assertEqual([item[2] for item in gp.measurement_in_progress], ['pending'])
+        self.assertEqual([item.itlabel for item in gp._in_flight.values()], ['pending'])
         self.assertEqual(gp.gp_iteration, 2)
         self.assertEqual(gp.task_dict['progress'], '25.00%')
         self.assertEqual(gp.my_ae.tell.call_count, 2)
@@ -84,13 +91,16 @@ class TestGpCAMCollection(unittest.TestCase):
         gp = self.gp
         gp.measurement_results_queue = Mock()
         gp.gpCAMstream.loc[0] = self.result(0.)
-        gp.measurement_in_progress = [(None, np.array([.5]), 'done'),
-                                      (None, np.array([1.]), 'pending')]
+        gp.complete_trial(gp.gpCAMstream.iloc[0]['trial_id'])
+        gp._in_flight = {
+            'done': PendingTrial(np.array([.5]), 'done'),
+            'pending': PendingTrial(np.array([1.]), 'pending'),
+        }
 
         def pending_check():
             self.assertEqual(len(gp.gpCAMstream), 2)
             self.assertEqual(gp.gp_iteration, 3)
-            self.assertEqual([item[2] for item in gp.measurement_in_progress], ['pending'])
+            self.assertEqual([item.itlabel for item in gp._in_flight.values()], ['pending'])
             self.assertEqual(gp.task_dict['progress'], '50.00%')
             return True
 
@@ -151,10 +161,12 @@ class TestGpCAMCollection(unittest.TestCase):
 
     def test_initial_collection_updates_real_data_pending_count_and_saves(self):
         gp = self.gp
+        gp._in_flight = {
+            'done': PendingTrial(np.array([0.]), 'done'),
+            'pending': PendingTrial(np.array([1.]), 'pending'),
+        }
         result = self.result(0.)
         gp.measurement_results_queue.put(result)
-        gp.measurement_in_progress = [(None, np.array([0.]), 'done'),
-                                      (None, np.array([1.]), 'pending')]
 
         self.assertIsNone(gp.gpcam_collect_measurement())
 
@@ -162,7 +174,7 @@ class TestGpCAMCollection(unittest.TestCase):
         self.assertEqual(len(gp.gpCAMstream), 1)
         self.assertEqual(gp.gpCAMstream.iloc[0]['value'], 3.)
         np.testing.assert_array_equal(gp.gpCAMstream.iloc[0]['position'], [0.])
-        self.assertEqual([item[2] for item in gp.measurement_in_progress], ['pending'])
+        self.assertEqual([item.itlabel for item in gp._in_flight.values()], ['pending'])
         self.assertEqual(gp.gp_iteration, 2)
         self.assertEqual(gp.task_dict['progress'], '25.00%')
         args, kwargs = gp.my_ae.tell.call_args
@@ -176,9 +188,11 @@ class TestGpCAMCollection(unittest.TestCase):
 
     def test_initialized_collection_restores_pending_points_before_local_training(self):
         gp = self.gp
+        gp._in_flight = {
+            'done': PendingTrial(np.array([0.]), 'done'),
+            'pending': PendingTrial(np.array([1.]), 'pending'),
+        }
         gp.measurement_results_queue.put(self.result(0.))
-        gp.measurement_in_progress = [(None, np.array([0.]), 'done'),
-                                      (None, np.array([1.]), 'pending')]
 
         gp.gpcam_collect_measurement(gpcam_initialized=True)
 
@@ -220,10 +234,12 @@ class TestGpCAMCollection(unittest.TestCase):
 
     def test_collection_restores_multiple_pending_points_as_one_batch(self):
         gp = self.gp
+        gp._in_flight = {
+            'done': PendingTrial(np.array([0.]), 'done'),
+            'pending1': PendingTrial(np.array([.5]), 'pending1'),
+            'pending2': PendingTrial(np.array([1.]), 'pending2'),
+        }
         gp.measurement_results_queue.put(self.result(0.))
-        gp.measurement_in_progress = [(None, np.array([0.]), 'done'),
-                                      (None, np.array([.5]), 'pending1'),
-                                      (None, np.array([1.]), 'pending2')]
         gp.my_ae.posterior_mean.return_value = {'m(x)': np.array([.25, .75])}
 
         gp.gpcam_collect_measurement(gpcam_initialized=True)
@@ -245,6 +261,7 @@ class TestGpCAMCollection(unittest.TestCase):
         gp.parallel_measurements = 2
         gp.task_dict.update(cancelled=False, paused=False)
         gp.gpCAMstream.loc[0] = self.result(0.)
+        gp.complete_trial(gp.gpCAMstream.iloc[0]['trial_id'])
         gp.my_ae.ask.side_effect = [
             {'x': [np.array([.5]), np.array([.25])]},
             {'x': [np.array([1.]), np.array([.75])]},
@@ -257,18 +274,19 @@ class TestGpCAMCollection(unittest.TestCase):
         events.attach_mock(gp.gpcam_train, 'train')
 
         def dispatch(point, iteration):
-            gp.measurement_in_progress.append((None, point, str(iteration)))
+            gp.register_trial(point, itlabel=str(iteration))
 
         gp.work_on_iteration = Mock(side_effect=dispatch)
         events.attach_mock(gp.work_on_iteration, 'dispatch')
 
         def train(method):
-            if method == 'local' and len(gp.measurement_in_progress) == 2:
+            if method == 'local' and len(gp._in_flight) == 2:
                 gp.task_dict['cancelled'] = True
 
         gp.gpcam_train.side_effect = train
 
         with patch('pse.gp.GPOptimizer', return_value=gp.my_ae):
+            gp.initialize()
             self.assertFalse(gp.gpcam_optimization_loop())
 
         self.assertEqual([c[0] for c in events.mock_calls], [
@@ -288,6 +306,7 @@ class TestGpCAMCollection(unittest.TestCase):
     def test_deferred_global_training_is_remembered_past_its_interval(self):
         gp = self.gp
         gp.gpCAMstream.loc[0] = self.result(0.)
+        gp.complete_trial(gp.gpCAMstream.iloc[0]['trial_id'])
         gp.measurement_results_queue.put(self.result(.5))
         gp.measurement_results_queue.put(self.result(1.))
 

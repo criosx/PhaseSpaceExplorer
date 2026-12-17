@@ -35,8 +35,7 @@ class BrokerGpServer(GpServer):
 
     def _start_service(self, data):
         try:
-            service = PSEPointService(**data)
-            service.initialize()
+            service = PSEPointService.create_initialized(**data)
         except ValueError as e:
             self.task_dict['cancelled'] = True
             self.task_dict['progress'] = '100%'

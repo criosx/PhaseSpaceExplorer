@@ -81,15 +81,15 @@ class TestRoadmapServer(unittest.TestCase):
                     client.get('/pause_pse')
                 self.assertEqual(client.post('/start_pse', json={}).status_code, 400)
                 self.assertIs(server.gpo, service)
-        self.service_factory.assert_not_called()
+        self.service_factory.create_initialized.assert_not_called()
 
     def test_start_still_initializes_and_registers_a_service(self):
         server = self.server_class()
         response = server.app.test_client().post('/start_pse', json={'exp_par': []})
         self.assertEqual(response.status_code, 200)
-        self.service_factory.assert_called_once_with(exp_par=[])
-        self.service_factory.return_value.initialize.assert_called_once_with()
-        self.worker.set_service.assert_called_once_with(self.service_factory.return_value)
+        self.service_factory.create_initialized.assert_called_once_with(exp_par=[])
+        self.worker.set_service.assert_called_once_with(
+            self.service_factory.create_initialized.return_value)
 
     def test_pause_resume_preserves_service_and_reports_state(self):
         server, service, client = self.make_running_server()
@@ -168,12 +168,14 @@ class TestRoadmapBrokerPause(unittest.IsolatedAsyncioTestCase):
         self.worker.set_service(self.service)
 
     async def test_pause_declines_points_and_resume_reenables_them(self):
+        model = self.service.my_ae
         self.client.get('/pause_pse')
         await self.worker._handle_request_point({'campaign_id': 'study'})
         self.worker._emit.assert_not_awaited()
         self.assertEqual(self.service._in_flight, {})
 
         self.assertEqual(self.client.post('/resume_pse', json={}).status_code, 200)
+        self.assertIs(self.service.my_ae, model)
         await self.worker._handle_request_point({'campaign_id': 'study'})
         self.worker._emit.assert_awaited_once()
         self.assertEqual(len(self.service._in_flight), 1)

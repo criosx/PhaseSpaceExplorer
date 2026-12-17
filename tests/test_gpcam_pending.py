@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from pse.gp import Gp
+from pse.gp import Gp, PendingTrial
 from roadmap_test_support import load_broker_worker
 
 
@@ -71,6 +71,55 @@ class TestGpCAMPending(unittest.TestCase):
         gp.my_ae.posterior_mean.assert_not_called()
         gp.my_ae.tell.assert_not_called()
 
+    def test_initialization_restores_core_batch_and_roadmap_sequential_policies(self):
+        for cls in (Gp, broker_worker.PSEPointService):
+            with self.subTest(cls=cls):
+                gp = self.make_gp(cls)
+                gp.gpCAMstream.loc[0] = {
+                    'parameter names': ['x', 'y'], 'position': np.array([0., 0.]),
+                    'value': 3., 'variance': .01, 'mutual information': None,
+                    'itlabel': 0, 'trial_id': 'seed',
+                }
+                gp.register_trial([0., 1.], trial_id='first')
+                gp.register_trial([1., 0.], trial_id='second')
+                events = Mock()
+                gp.gpcam_init_ae = events.initialize
+                gp.gpcam_add_pending_observations = events.pending
+
+                gp.initialize()
+                gp.initialize()  # Readiness prevents duplicate restoration.
+
+                self.assertTrue(gp._initialized)
+                calls = events.mock_calls
+                self.assertEqual(calls[0][0], 'initialize')
+                if cls is Gp:
+                    self.assertEqual([c[0] for c in calls], ['initialize', 'pending'])
+                    np.testing.assert_array_equal(calls[1].args[0], [[0., 1.], [1., 0.]])
+                    self.assertEqual(gp.gp_iteration, 2)
+                else:
+                    self.assertEqual([c[0] for c in calls], ['initialize', 'pending', 'pending'])
+                    np.testing.assert_array_equal(calls[1].args[0], [[0., 1.]])
+                    np.testing.assert_array_equal(calls[2].args[0], [[1., 0.]])
+                    self.assertEqual(gp.gp_iteration, 0)
+                self.assertEqual(list(gp._in_flight), ['first', 'second'])
+                self.assertEqual(gp.gpCAMstream['trial_id'].tolist(), ['seed'])
+
+    def test_initialization_without_real_data_does_not_restore_placeholders(self):
+        for cls in (Gp, broker_worker.PSEPointService):
+            with self.subTest(cls=cls):
+                gp = self.make_gp(cls)
+                gp.register_trial([0., 1.], trial_id='pending')
+                gp.gpcam_init_ae = Mock()
+                gp.gpcam_add_pending_observations = Mock()
+
+                gp.initialize()
+                gp.initialize()
+
+                self.assertTrue(gp._initialized)
+                gp.gpcam_init_ae.assert_called_once_with()
+                gp.gpcam_add_pending_observations.assert_not_called()
+                self.assertEqual(gp.gp_iteration, 1 if cls is Gp else 0)
+
     def test_roadmap_without_real_data_keeps_phantom_guard(self):
         gp = self.make_gp(broker_worker.PSEPointService)
 
@@ -84,8 +133,9 @@ class TestGpCAMPending(unittest.TestCase):
         gp.gpCAMstream.loc[0] = {
             'parameter names': ['x', 'y'], 'position': np.array([0., 0.]),
             'value': 3., 'variance': .01, 'mutual information': None, 'itlabel': 0,
+            'trial_id': '0',
         }
-        gp._in_flight = {'first': np.array([0., 1.])}
+        gp._in_flight = {'first': PendingTrial(np.array([0., 1.]))}
         events = Mock()
         events.attach_mock(gp.my_ae.posterior_mean, 'mean')
         events.attach_mock(gp.my_ae.tell, 'tell')

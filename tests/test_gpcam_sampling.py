@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from pse.gp import Gp
+from pse.gp import Gp, PendingTrial
 from roadmap_test_support import load_broker_worker
 
 
@@ -43,6 +43,7 @@ class TestGpCAMSampling(unittest.TestCase):
                 'parameter names': ['x'], 'position': np.array([position]),
                 'value': float(index), 'variance': .01,
                 'mutual information': None, 'itlabel': index,
+                'trial_id': str(index),
             }
 
     def test_sampler_avoids_supplied_positions_without_registering_or_copying(self):
@@ -53,7 +54,7 @@ class TestGpCAMSampling(unittest.TestCase):
         self.assertTrue(np.shares_memory(point, gp.gp_evaluation_points))
         self.assertEqual(draw.call_count, 3)
         self.assertEqual(gp.gp_iteration, 0)
-        self.assertEqual(gp.measurement_in_progress, [])
+        self.assertEqual(gp._in_flight, {})
         gp.my_ae.ask.assert_not_called()
         gp.my_ae.tell.assert_not_called()
 
@@ -112,10 +113,11 @@ class TestGpCAMSampling(unittest.TestCase):
 
     def run_until_one_dispatch(self, gp):
         def dispatch(point, iteration):
-            gp.measurement_in_progress.append((None, point, str(iteration)))
+            gp.register_trial(point, itlabel=str(iteration))
             gp.task_dict['cancelled'] = True
         gp.work_on_iteration = Mock(side_effect=dispatch)
         with patch('pse.gp.GPOptimizer', return_value=gp.my_ae):
+            gp.initialize()
             self.assertFalse(gp.gpcam_optimization_loop())
         return gp.work_on_iteration.call_args.args[0]
 
@@ -131,7 +133,7 @@ class TestGpCAMSampling(unittest.TestCase):
     def test_core_initial_sampling_excludes_completed_and_pending_positions(self):
         gp = self.make_gp(parallel_measurements=2)
         self.seed(gp, [0.])
-        gp.measurement_in_progress = [(None, np.array([1.]), 'pending')]
+        gp._in_flight = {'pending': PendingTrial(np.array([1.]), 'pending')}
         with patch('numpy.random.randint', side_effect=[0, 2, 1]) as draw:
             point = self.run_until_one_dispatch(gp)
         np.testing.assert_array_equal(point, [.5])
@@ -142,7 +144,7 @@ class TestGpCAMSampling(unittest.TestCase):
         gp = self.make_gp(broker_worker.PSEPointService)
         self.seed(gp, [0.])
         gp.gp_discrete_points = [np.array([0.]), np.array([.5])]
-        gp._in_flight = {'pending': np.array([.5])}
+        gp._in_flight = {'pending': PendingTrial(np.array([.5]))}
         with patch('numpy.random.randint', side_effect=[1, 0]) as draw:
             trial, parameters, context = gp.request_point()
         self.assertEqual(draw.call_count, 2)
@@ -156,13 +158,13 @@ class TestGpCAMSampling(unittest.TestCase):
     def test_roadmap_exhausted_initial_pool_takes_extra_draw_without_phantom(self):
         gp = self.make_gp(broker_worker.PSEPointService)
         gp.gp_discrete_points = [np.array([0.]), np.array([.5])]
-        gp._in_flight = {'a': np.array([0.]), 'b': np.array([.5])}
+        gp._in_flight = {'a': PendingTrial(np.array([0.])), 'b': PendingTrial(np.array([.5]))}
         with patch('numpy.random.randint', side_effect=[0] * 20 + [1]) as draw:
             trial, parameters, _ = gp.request_point()
         self.assertEqual(draw.call_count, 21)
         self.assertEqual(parameters, {'x': .5})
         self.assertIn(trial, gp._in_flight)
-        self.assertEqual(gp.gp_iteration, 1)
+        self.assertEqual(len(gp._in_flight), 3)
         gp.my_ae.tell.assert_not_called()
 
     def test_roadmap_first_initial_point_remains_random_even_with_discrete_candidates(self):
@@ -188,10 +190,10 @@ class TestGpCAMSampling(unittest.TestCase):
         np.testing.assert_array_equal(gp.my_ae.ask.call_args.kwargs['input_set'], [[0., 1.]])
         self.assertEqual(gp.my_ae.ask.call_args.kwargs['n'], 1)
         self.assertEqual(parameters, {'x': .5})
-        np.testing.assert_array_equal(gp._in_flight[trial], [.5])
+        np.testing.assert_array_equal(gp._in_flight[trial].position, [.5])
         self.assertEqual(context, {'acq_func': 'variance', 'training_set_size': 3,
                                    'uncertainty_at_suggestion': .04})
-        self.assertEqual(gp.gp_iteration, 1)
+        self.assertEqual(gp._grid_cursor, 0)
         gp.gpcam_train.assert_not_called()
 
     def test_roadmap_acquisition_failure_does_not_register_or_advance_trial(self):
@@ -201,14 +203,14 @@ class TestGpCAMSampling(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'ask failed'):
             gp.request_point()
         self.assertEqual(gp._in_flight, {})
-        self.assertEqual(gp.gp_iteration, 0)
+        self.assertEqual(gp._grid_cursor, 0)
         gp.iterations_inprogress_save_to_file.assert_not_called()
 
     def test_roadmap_grid_requests_do_not_use_gpcam_selection_helpers(self):
         gp = self.make_gp(broker_worker.PSEPointService, optimizer='grid')
         gp.gpcam_sample_initial_point = Mock(side_effect=AssertionError('GP-only helper'))
         gp.gpcam_ask_points = Mock(side_effect=AssertionError('GP-only helper'))
-        gp._in_flight = {'pending': np.array([0.])}
+        gp._in_flight = {'pending': PendingTrial(np.array([0.]))}
         _, parameters, _ = gp.request_point()
         self.assertEqual(parameters, {'x': .5})
 

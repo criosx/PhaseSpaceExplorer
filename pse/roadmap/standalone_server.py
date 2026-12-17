@@ -28,6 +28,7 @@ class StandaloneGpServer(GpServer):
         try:
             if not gpo.gp_hardware_initialization():
                 return
+            gpo.initialize()
             if gpo.optimizer == 'grid':
                 gpo.gridsearch_optimization_loop()
             else:

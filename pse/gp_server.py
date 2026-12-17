@@ -110,8 +110,7 @@ class GpServer:
     def start_gp_thread(self, data, from_pause=False, gpobject=None):
         try:
             if from_pause:
-                # just reinitialize the object with updated arguments, keep inits from children untouched
-                GpObject.__init__(self.gpo, **data)
+                self.gpo.prepare_resume(**data)
             else:
                 self.gpo = gpobject(**data)
         except ValueError as e:
@@ -137,7 +136,8 @@ class GpServer:
             # PSE not cancelled, but process not alive -> gp is in pause
             # shut down hardware
             if self.gpo is not None:
-                self.gpo.gp_hardware_shutdown()
+                if self.gpo.gp_hardware_shutdown():
+                    self.gpo._hardware_prepared = False
                 self.gpo = None
         return "PSE stopped"
 
