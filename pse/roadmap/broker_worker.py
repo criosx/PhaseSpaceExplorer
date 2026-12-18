@@ -154,15 +154,17 @@ class PSEPointService(Gp):
     # ------------------------------------------------------------------
 
     def initialize(self) -> None:
-        """Initialize the service.  For gpcam, builds the GPOptimizer.
-        For grid, the axes are already set up by Gp.__init__; nothing extra needed.
-        Call once after construction, before registering with the broker worker.
+        """
+        Build the passive optimizer and restore placeholders only for retained trials.
+        Grid axes are prepared by construction. Finalize a dropped/fresh pending
+        snapshot only after successful preparation, before publishing readiness.
+
+        :return: no return value
         """
         if self._initialized:
             return
         if isinstance(self.acq_func, str):
-            # Base reconfiguration on explicit resume restores constructor
-            # arguments; resolve the service acquisition name before model work.
+            # Resolve constructor acquisition names before model preparation.
             self._acq_func_name = self.acq_func
             self.acq_func = ACQUISITION_FUNCTIONS.get(self.acq_func, acq_variance_target)
         if self.optimizer == "gpcam":
@@ -206,6 +208,7 @@ class PSEPointService(Gp):
             # Total Cartesian product size — PS uses this as max_steps to stop the
             # campaign automatically once every grid point has been measured.
             self.feasible_point_count = sum(1 for _ in itertools.product(*self.axes))
+        self._finish_restart()
         self._initialized = True
         logger.info(
             "PSEPointService initialized: optimizer=%s, n_params=%d, feasible=%s",
@@ -844,12 +847,20 @@ class PSEBrokerWorker:
         logger.info("PSE service finalized for campaign %s.", campaign_id)
 
     async def _handle_configure(self, payload: dict) -> None:
-        """Construct and initialize a new PSEPointService from the broker payload.
-
-        Called when PS sends command.pse.configure in response to start_campaign.
-        Replaces any existing service.  Publishes pse.ready (has_service=True)
-        on success so PS knows it can start sending request_point commands.
         """
+        Construct a passive service with explicit restart and in-flight recovery options.
+        Publish readiness only after successful model preparation and persistence.
+        :param payload: (dict) Campaign configuration with parameter_space, optional restart (default True),
+                        keep_in_flight (default True), and the remaining optimizer settings.
+
+        :return: no return value
+        """
+        if 'resume' in payload:
+            logger.error('configure uses restart for file recovery; resume is reserved for unpausing.')
+            return
+        if not isinstance(payload.get('restart', True), bool) or not isinstance(payload.get('keep_in_flight', True), bool):
+            logger.error('configure restart and keep_in_flight must be booleans.')
+            return
         parameter_space = payload.get("parameter_space")
         if not parameter_space:
             logger.warning("configure received with empty parameter_space — ignoring.")
@@ -922,7 +933,8 @@ class PSEBrokerWorker:
                 gpcam_init_dataset_size=int(payload.get("gpcam_init_dataset_size", 10)),
                 train_global_every=payload.get("train_global_every"),
                 signal_estimate=float(payload.get("signal_estimate", 10.0)),
-                resume=bool(payload.get("resume", True)),
+                restart=payload.get("restart", True),
+                keep_in_flight=payload.get("keep_in_flight", True),
             )
             await asyncio.to_thread(service.iterations_inprogress_save_to_file)
         except Exception:

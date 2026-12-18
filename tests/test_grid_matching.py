@@ -97,7 +97,7 @@ class TestGridMatchingIntegration(unittest.TestCase):
                 dict(name='y', type='parameter', value=0., lower_opt=0.,
                      upper_opt=1., step_opt=.5, optimize=True),
             ],
-            storage_path=directory.name, optimizer='grid', resume=False,
+            storage_path=directory.name, optimizer='grid', restart=False,
         )
         gp.results_io = Mock()
         gp.plot_results = Mock()

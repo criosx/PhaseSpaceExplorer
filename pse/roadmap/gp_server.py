@@ -34,12 +34,18 @@ class BrokerGpServer(GpServer):
         self._broker.set_service(None)
 
     def _start_service(self, data):
+        """
+        Construct and publish a passive service using its startup recovery options.
+        :param data: (dict) Constructor configuration including restart and keep_in_flight.
+
+        :return: (string or tuple) Startup message or configuration error with HTTP 400.
+        """
         try:
             service = PSEPointService.create_initialized(**data)
         except ValueError as e:
             self.task_dict['cancelled'] = True
             self.task_dict['progress'] = '100%'
-            return str(e)
+            return str(e), 400
 
         self.gpo = service
         self.task_dict['progress'] = '0%'
@@ -59,11 +65,18 @@ class BrokerGpServer(GpServer):
         return data
 
     def start_pse(self):
+        """
+        Start a new passive service after validating startup eligibility and recovery naming.
+
+        :return: (string or Flask response) Startup result or HTTP configuration error.
+        """
         data = self.check_post()
+        if 'resume' in data:
+            abort(400, description='Use restart for file recovery; resume is reserved for unpausing.')
         # ROADMAP: reject replacement of a running OR paused service only on start.
         if self.gpo is not None and not self.task_dict.get('cancelled', True):
             abort(400, description='Another PSE optimization is already running.')
-        return self.pse_go(data, from_pause=False)
+        return self.pse_go(data)
 
     def get_info(self):
         return jsonify({
@@ -95,18 +108,36 @@ class BrokerGpServer(GpServer):
             self._set_paused(True)
         return "PSE paused"
 
-    def pse_go(self, data, from_pause=False):
+    def pse_go(self, data):
+        """
+        Dispatch startup of a new passive service without creating an optimization loop.
+        :param data: (dict) Constructor settings, including optional legacy client metadata.
+
+        :return: (string or Flask response) Service startup result.
+        """
         data.pop('client', None)
-
-        if from_pause:
-            if self.gpo is not None:
-                self._set_paused(False)
-            return "PSE resumed"
-
         return self._start_service(data)
 
-    def resume_pse(self):
+    def run_pse(self):
+        """
+        Reject local loop execution for a passive broker service.
+        Suggestions and results remain driven by external broker commands.
+
+        :return: (Flask response) HTTP 409 explaining that local loop execution is unavailable.
+        """
         self.check_post()
+        abort(409, description='Passive broker services do not run a local optimization loop.')
+
+    def resume_pse(self):
+        """
+        Unpause the retained passive service without applying configuration.
+        Stop and start a new service to change settings or restart from files.
+
+        :return: (string or Flask response) Resume result or HTTP error for a nonempty payload.
+        """
+        data = self.check_post()
+        if data:
+            abort(400, description='Resume accepts no configuration. Stop PSE before changing settings.')
         if self.gpo is not None and self.gpo._paused:
             self._set_paused(False)
             return "PSE resumed"

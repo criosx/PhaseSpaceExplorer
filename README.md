@@ -15,7 +15,7 @@ RabbitMQ and ROADMAP are optional integrations.
 | `GUI/` | Streamlit application; launches the core Flask server |
 | `pse.roadmap.broker_worker` | Passive `PSEPointService` and RabbitMQ worker for Protocol Studio |
 | `pse.roadmap.gp_server` | `BrokerGpServer`; exposes the passive service over HTTP and starts its broker worker |
-| `pse.roadmap.roadmap` | Legacy `ROADMAP_Gp`; directly drives liquid-handler/QCMD measurements |
+| `archive/roadmap.py` | Archived legacy liquid-handler/QCMD integration; outside the installed packages |
 
 See [ROADMAP integrations](pse/roadmap/README.md) for broker commands, passive
 pause/resume behavior, and the legacy hardware integration.
@@ -78,21 +78,22 @@ gp = Gp(
     optimizer="gpcam",  # use "grid" for grid search
     gpcam_init_dataset_size=3,
     gpcam_iterations=6,
-    resume=False,
+    restart=False,
 )
 gp.run()
 ```
 
 `exp_par` accepts a pandas DataFrame or data convertible to one. At least one
-parameter must have `optimize=True`. Pass `resume=True` to load saved measurements
+parameter must have `optimize=True`. Pass `restart=True` to load saved measurements
 from the same storage directory; initialization then rebuilds the optimizer.
 
 Construction loads configuration, completed observations, and pending trial
 registrations. `initialize()` is a separate, idempotent phase that creates the
 gpCAM optimizer and restores pending model state; grid mode requires no GP.
 `Gp.run()` invokes this phase during startup, after hardware initialization and
-before optimization. Core HTTP start/resume already use `run()`, so both follow
-the same ordering. `prepare_start()` provides that ordered preparation without
+before optimization. Core HTTP startup uses this ordering in its worker;
+resume only unpauses the retained object; a separate execution request launches its worker.
+`prepare_start()` provides ordered preparation without
 entering the loop, and `Gp.create_initialized(**constructor_arguments)` constructs
 and prepares an instance in one call. The factory is inherited: it completes
 the subclass constructor, prepares hardware for an active optimizer, then calls
@@ -104,18 +105,78 @@ twice. Hardware-preparation failure raises `RuntimeError`; other preparation
 errors propagate. A failed factory attempts to shut down successfully prepared
 hardware before propagating the original error.
 
-`prepare_resume(**configuration)` prepares the existing object for resume while
-retaining hardware, the live trial registry, result queue, and subclass state.
-Optional configuration uses the core constructor arguments and their saved-data
-loading behavior; without configuration, it rebuilds from the current data.
-Follow it with `run(from_pause=True)`, which consumes the preparation without
-rebuilding again. A direct `run(from_pause=True)` prepares resume itself. Core
-HTTP resume uses this explicit preparation path; HTTP fresh start still prepares
-inside its worker to retain asynchronous startup. ROADMAP HTTP unpause continues
-to retain the existing model.
+`prepare_resume()` only unpauses an initialized paused object. It retains the
+same model, trained hyperparameters, configuration, pending placeholders, result
+queue, hardware, and control dictionary. It leaves status `ready` and does not
+launch a loop. Follow it with ordinary `run()` when local execution is wanted.
+Configuration arguments are not accepted. Stop the current optimization and
+construct a new object to change its settings.
+Construction always creates independent control state, readiness flags, trial
+registries, and a result queue. Pause/resume retains the existing instance and
+does not invoke its constructor again.
 
-`initialize()` remains a model-only operation for callers managing hardware
-themselves. Data-free models are valid: creating a ready object does not remove
+`run()` has no `from_pause` argument and never unpauses an object. Calling it
+while paused returns immediately without model or hardware work. Calling it
+without a control dictionary retains the existing one. An explicitly supplied
+dictionary must contain both `cancelled` and `paused`. Cancelled or uninitialized
+objects cannot be unpaused with `prepare_resume()`.
+
+Each `run()` call invokes the selected optimization loop once; iteration belongs
+to that loop. The loop's completion flag does not trigger automatic reentry.
+`run()` reports execution/cleanup success rather than completion of all iterations. Direct Python
+callers must wait for the previous call to return (or join its worker thread)
+before unpausing and invoking `run()` again. The server already serializes these
+operations, and the GUI still performs Resume followed by Run automatically.
+
+File-based recovery is called **restart**, consistently in the constructor,
+HTTP startup, and broker configuration:
+
+```python
+restarted = Gp(
+    exp_par=parameters,
+    storage_path="pse_run",
+    restart=True,
+    keep_in_flight=False,
+)
+restarted.run()
+```
+
+`restart=True` (the default) loads saved completed observations. With
+`keep_in_flight=True` (also the default), saved pending trials are registered and
+their GP placeholders restored. With `keep_in_flight=False`, only completed
+observations enter the new model; pending trials and their placeholders are
+dropped. `restart=False` starts without loading previous observations or trials.
+Both options must be booleans. The constructor's former `resume` argument has
+been replaced by `restart`; it is no longer accepted.
+Saved observations must remain compatible with the supplied parameter names,
+ordering, dimensions, and grid geometry; restart does not migrate those schemas.
+
+Core HTTP startup prepares inside its worker. Resume accepts only `{}` and
+retains the model without launching a worker. `POST /run_pse` with `{}` separately
+starts `Gp.run()` on the retained, initialized, unpaused optimizer. Duplicate
+worker launches and invalid lifecycle/configuration requests are rejected.
+Failed execution launch leaves the optimizer ready and unpaused for retry.
+
+The core GUI always runs the optimization loop: clearing Pause automatically
+sends Resume followed by Run. No separate execution control is needed in the
+normal unpause flow. If Resume succeeds but Run fails, the GUI offers Retry or
+Stop while configuration remains locked. Retry sends only Run. Startup options
+choose file recovery and whether to keep in-flight trials. Optimizer, parameter,
+and project/storage settings stay locked while running, paused, or ready.
+Passive ROADMAP unpause retains its service/model without a local loop.
+
+Existing-object GUI controls do not require locally loaded startup parameters,
+settings, or a results directory. Startup editors and options are shown only
+while idle. Parameter selection is validated and serialized only when a new
+Start is requested; missing/invalid selection shows a message without submitting
+a request. That preparation copies the payload rather than modifying the caller's
+dataframe or settings. Detailed optimizer validation remains on the server.
+The grid monitor reads saved coordinate metadata and falls back to cell indices
+when metadata is unavailable, so it also needs no local parameter configuration.
+
+`initialize()` prepares the model and commits any fresh/drop pending snapshot;
+it leaves hardware preparation to its caller. Data-free models are valid:
+creating a ready object does not remove
 the need for initial sampling or data-availability checks.
 
 Direct callers of `gpcam_optimization_loop()` must first call `initialize()`;
@@ -127,7 +188,8 @@ For application-specific measurements, subclass `Gp` and implement
 and `gp_hardware_shutdown()`. A measurement implementation must put its completed
 entry, including `value` and `variance`, on the supplied results queue. A server
 subclass can select that GP class by overriding `pse_go()` and calling
-`start_gp_thread(data, from_pause=from_pause, gpobject=YourGpClass)`.
+`start_gp_thread(data, gpobject=YourGpClass)`. These startup hooks no longer
+accept `from_pause`; resume and retained-object execution have separate endpoints.
 
 ### Discrete GP candidates
 
@@ -154,18 +216,38 @@ python -m pse.gp_server 5025
 For programmatic startup, `GpServer().run(port=5025)` uses a specified port;
 `GpServer().run()` selects an available port and prints it. Starting the server
 does not start an exploration. Send a JSON configuration to `/start_pse` or use
-the GUI. Request bodies contain the same arguments as `Gp(...)` above.
+the GUI. Only `/start_pse` takes constructor arguments; Resume and Run require `{}`.
 
 | Method | Endpoint | Behavior |
 |---|---|---|
 | GET | `/` | Server health text |
-| GET | `/get_status` | Plain-text optimization status |
-| POST | `/start_pse` | Start an exploration with GP constructor arguments |
+| GET | `/get_status` | Plain-text status including `running`, `pausing`, `paused`, `ready`, `stopping`, or `idle` |
+| POST | `/start_pse` | Construct an optimizer with configuration and restart policy, then launch its initial loop |
 | GET | `/pause_pse` | Pause the loop, wait for its worker, and retain initialized hardware |
-| POST | `/resume_pse` | Reinitialize GP configuration on the retained object and restart its loop; send GP constructor arguments |
+| POST | `/resume_pse` | Unpause the retained optimizer without reconfiguration; send `{}` |
+| POST | `/run_pse` | Launch a loop on the retained initialized, unpaused optimizer; send `{}` |
 | GET | `/stop_pse` | Stop the loop and shut down hardware |
 
-A paused exploration must be resumed or stopped before starting another one.
+A paused or ready exploration retains its configuration and hardware. Stop it
+before constructing a replacement. Resume alone leaves it ready with no worker;
+Run starts execution, and Stop can release it without executing a loop. Normal
+loop completion shuts down hardware and reports idle; a completed optimizer
+can then be replaced. The GUI follows server state rather than observation
+counts when deciding whether configuration can be edited.
+It applies recognized states on the first successful poll, including idle after
+a short startup/resumed loop has already finished; no extra grace poll is needed.
+
+Stop captures the current optimizer and worker, blocks new lifecycle requests
+with HTTP 409 while cleanup is pending, and releases only those captured
+references. Status remains `stopping` until cleanup finishes, even if the exiting
+loop reports idle first. Repeated Stop requests do not duplicate cleanup.
+Cleanup errors retain references for a subsequent Stop attempt.
+
+When startup reports failure, the GUI enters a failed state with Stop available
+and Pause disabled. Configuration stays locked until Stop succeeds and the
+server reports idle; a failed Stop remains retryable. This does not add automatic
+cleanup for the broader hardware/measurement-worker failure paths.
+
 The legacy `client` field is ignored by the core server; it does not select
 ROADMAP hardware. Use a server subclass for that purpose.
 
@@ -183,7 +265,7 @@ if omitted).
 | `evaluation_points.json` | Explicitly supplied discrete candidate points, when saved by the optimizer |
 | `plots/` | Generated prediction and result plots |
 
-Resume loads measurements from disk and initializes a new GP optimizer. The
+Restart loads measurements from disk and initializes a new GP optimizer. The
 package does not write a `gp_state.pkl` snapshot of a live optimizer. Legacy
 ROADMAP hardware measurements additionally write `results/results.json` with raw
 measurements and controls.
@@ -201,14 +283,27 @@ puts `trial_id` in the measurement entry. Custom `do_measurement()` overrides
 must retain that field when posting results. Direct calls to
 `gpcam_process_measurement()` or `gridsearch_process_measurement()` likewise
 require a registered trial ID; unknown or already-finished results are ignored.
-Core reinitialization on resume preserves the live registry and result queue.
-On a fresh process start with `resume=True`, PSE also reads
+Pause/resume preserves the live registry, queue, and model.
+On startup with `restart=True, keep_in_flight=True`, PSE also reads
 `results/current_iterations.pkl` before startup can overwrite it, restoring
 requested positions, IDs, and storage labels. This works even if no completed
 GP measurements have been saved yet. IDs already present in the completed GP
 stream are skipped; a missing or empty pending file is valid. An invalid pending
-snapshot fails startup without overwriting the file. `resume=False` deliberately
-starts without loading saved registrations.
+snapshot fails startup without overwriting the file when keeping pending trials.
+
+`restart=True, keep_in_flight=False` skips old pending registrations and builds
+from completed observations only. GP placeholders live only in `GPOptimizer`
+data; `gpCAMstream` and its files contain real observations, including valid
+completed readings at the same coordinates as dropped trials. After successful
+model initialization, the pending snapshot is atomically replaced to prevent
+old registrations returning on the next restart. A failed initialization or
+snapshot write preserves the old snapshot. A fresh `restart=False` initialization
+also replaces the old pending snapshot with the new run's registrations.
+
+Dropping registrations does not stop external experiments. Late results for
+unregistered IDs are ignored. An explicit `notify_in_flight` command can register
+an outstanding trial again; integrations choosing to drop work should omit that
+replay for abandoned trials.
 
 Restoring registrations does not recreate hardware jobs or measurement threads.
 Core needs outstanding results delivered by the experiment integration; ROADMAP
@@ -237,7 +332,7 @@ cases are logged. `miniter` therefore counts retained observations; persistent
 disagreement may prevent a cell from reaching that target. This rule assumes a
 stable response at each grid cell and can reject genuine drift.
 
-The grid JSON output includes `aggregation: "inverse_variance_mean_v1"` so resume
+The grid JSON output includes `aggregation: "inverse_variance_mean_v1"` so restart
 can distinguish these statistics from older files that overwrote measurements.
 When that marker is absent, each populated cell is loaded as one retained
 observation with its saved value and variance, and a warning is logged. Previously

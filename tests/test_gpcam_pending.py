@@ -21,7 +21,7 @@ class TestGpCAMPending(unittest.TestCase):
             exp_par=[dict(name=name, type='parameter', value=0., lower_opt=0.,
                           upper_opt=1., step_opt=1., optimize=True)
                      for name in ('x', 'y')],
-            storage_path=directory.name, resume=False, signal_estimate=2.,
+            storage_path=directory.name, restart=False, signal_estimate=2.,
         )
         gp.my_ae = Mock()
         gp.gpcam_train = Mock()

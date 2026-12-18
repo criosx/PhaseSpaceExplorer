@@ -25,10 +25,10 @@ class TestRoadmapGridCursor(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         return directory.name
 
-    def make_service(self, directory=None, optimizer='grid', resume=False):
+    def make_service(self, directory=None, optimizer='grid', restart=False):
         service = broker.PSEPointService(
             exp_par=PARAMETERS, storage_path=directory or self.directory(),
-            optimizer=optimizer, resume=resume, gpcam_init_dataset_size=2,
+            optimizer=optimizer, restart=restart, gpcam_init_dataset_size=2,
         )
         service.initialize()
         service.plot_results = Mock()
@@ -102,7 +102,7 @@ class TestRoadmapGridCursor(unittest.TestCase):
         pending, _, _ = original.request_point()
         self.assertEqual(original._grid_cursor, 1)
 
-        restored = self.make_service(directory, resume=True)
+        restored = self.make_service(directory, restart=True)
 
         self.assertEqual(restored._grid_cursor, 0)
         self.assertIn(pending, restored._in_flight)
@@ -116,7 +116,7 @@ class TestRoadmapGridCursor(unittest.TestCase):
         trial_id, parameters, _ = original.request_point()
         original.submit_result(trial_id, 4., .1)
 
-        restored = self.make_service(directory, resume=True)
+        restored = self.make_service(directory, restart=True)
         _, repeated, _ = restored.request_point()
 
         self.assertEqual(repeated, parameters)

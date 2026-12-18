@@ -21,7 +21,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
         gp = cls(
             exp_par=[dict(name='x', type='parameter', value=0., lower_opt=0.,
                           upper_opt=1., step_opt=.5, optimize=True)],
-            storage_path=directory.name, resume=False, gpcam_iterations=4,
+            storage_path=directory.name, restart=False, gpcam_iterations=4,
             gpcam_init_dataset_size=2, train_global_every=3,
         )
         gp.task_dict.update(cancelled=False, paused=False, status='running')

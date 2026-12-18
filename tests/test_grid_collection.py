@@ -20,7 +20,7 @@ class TestGridCollection(unittest.TestCase):
                 dict(name='y', type='parameter', value=0., lower_opt=0.,
                      upper_opt=1., step_opt=.5, optimize=True),
             ],
-            storage_path=directory.name, optimizer='grid', miniter=1, resume=False,
+            storage_path=directory.name, optimizer='grid', miniter=1, restart=False,
         )
         gp = self.gp
         gp.task_dict.update(cancelled=False, paused=False)

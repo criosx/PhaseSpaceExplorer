@@ -1,6 +1,6 @@
 # PhaseSpaceExplorer agent handover
 
-Updated: 2026-12-16. All repository paths below are relative to the project root.
+Updated: 2026-12-18. All repository paths below are relative to the project root.
 Current baseline: commit `3b3505a` (`splitting pse gpcam optimization loop into
 separate functions that can be reused`); working tree was clean before this
 line of work. It now includes the registry migration, pending-restart recovery,
@@ -16,6 +16,42 @@ fixed compatibility problems while keeping these execution models separate.
 
 Preserve these decisions:
 
+- In future work, keep function and method docstrings in the format established
+  in `pse/gp.py`: a multiline description, typed `:param name:` entries for all
+  arguments except `self`/`cls`, and a blank line before `:return:` (including
+  `no return value` where appropriate). Document defaults and behavior accurately
+  when adding or updating functions. Keep `AGENT_HANDOVER.md` current alongside
+  the work. This is an ongoing user preference, confirmed on 2026-12-18.
+- The legacy `pse/roadmap/roadmap.py` and its acquisition tests are now retained
+  in top-level `archive/`. Ignore this legacy implementation in future core
+  refactors unless the user explicitly requests work on it. Active passive
+  ROADMAP broker code remains supported under `pse/roadmap/`.
+- Resume means unpausing the retained optimizer with unchanged configuration,
+  model, hyperparameters, queue, and pending work. `prepare_resume()` takes no
+  configuration and never rebuilds. Stop before changing settings. File-based
+  recovery is named `restart` in the constructor, HTTP startup, and broker
+  configure payload; the former `resume` configuration option is not accepted.
+  `restart=True, keep_in_flight=True` preserves saved pending registrations;
+  `keep_in_flight=False` retains completed observations but drops pending trials
+  and their model placeholders. Both options default to True.
+- `Gp.__init__()` initializes a new object's control state, readiness flags,
+  registries, and result queue directly. Do not re-call it to resume a retained
+  object. File restart recovers saved work into independent runtime state;
+  actual pause/resume retains the existing instance without invoking construction.
+- Each unpaused `Gp.run()` invocation dispatches the selected optimizer loop
+  once. It never retries based on the loop's completion flag. Direct Python
+  callers must wait for the previous run to exit before unpausing or invoking
+  another run; HTTP lifecycle checks already enforce this ordering.
+- Core Resume only unpauses and reports ready; it never launches a worker.
+  `POST /run_pse` separately launches `Gp.run()` on the retained object.
+  The core GUI always drives the loop and intentionally sends Resume then Run
+  behind its existing unpause control. Preserve that one-action GUI behavior.
+  If the second request fails, retain ready state and offer Run-only retry or
+  Stop; configuration stays locked. Passive ROADMAP does not use the local loop.
+- GUI lifecycle controls operate without local startup parameters/settings.
+  Validate/serialize constructor parameters only for an explicit new Start.
+  Active views render controls without loading startup editors or persisting
+  startup settings; the grid monitor uses saved metadata or cell indices.
 - Keep the core optimizer usable independently of ROADMAP and RabbitMQ.
 - ROADMAP may depend on the core; core optimizer/server code should not import
   ROADMAP integrations.
@@ -39,7 +75,7 @@ Preserve these decisions:
 | `pse/gp_server.py` | Core Flask `GpServer`: runs `Gp.run()` in a worker thread |
 | `pse/roadmap/broker_worker.py` | Passive `PSEPointService` and `PSEBrokerWorker`; Protocol Studio owns experiment execution |
 | `pse/roadmap/gp_server.py` | `BrokerGpServer`: broker startup and HTTP access to the passive service |
-| `pse/roadmap/roadmap.py` | Legacy hardware-driving `ROADMAP_Gp`, using `lh_manager` and QCMD reduction |
+| `archive/roadmap.py` | Archived legacy hardware integration; outside the installed packages and current refactoring scope |
 | `pse/configuration.py`, `pse/streamlit_components.py` | Core GUI configuration and controls, using shared DataManager support |
 | `GUI/main.py`, `GUI/pages/` | Core GUI; File System and Phase Space Explorer pages, with an embedded job monitor |
 
@@ -47,7 +83,8 @@ The passive broker service does not run `Gp.run()`. Its pause flag prevents new
 point requests from being serviced; outstanding results are still accepted and
 incorporated. A request already being processed may finish. Resume clears the
 flag on the existing service without reconstructing the GP or touching hardware.
-The legacy `ROADMAP_Gp` instead uses the core measurement loop and hardware hooks.
+The archived legacy `ROADMAP_Gp` is retained for reference and is not maintained
+against current core lifecycle changes.
 
 Core server: `python -m pse.gp_server 5025`.
 Broker server: `python -m pse.roadmap.gp_server 5025` (requires broker dependencies
@@ -113,9 +150,9 @@ The user considers this a more fundamental restructuring. Known reproductions:
 1. An exception in an optimization loop escapes `Gp.run()` without hardware
    shutdown and can leave status as `"running"`. Some failure returns also bypass
    cleanup; there is no comprehensive ownership/cleanup structure.
-2. Invalid configuration during resume sets `task_dict['cancelled']=True` in
-   `start_gp_thread()`. A subsequent `stop_pse()` returns “already stopped” without
-   shutting down the hardware retained by the paused object.
+2. **Fixed on 2026-12-18:** resume rejects configuration entirely and retains
+   pause on rejection, so stop can shut down retained hardware. Resume no longer
+   rebuilds the model. The other deferred hardware lifecycle problems remain.
 3. Cancellation can shut down hardware while measurement threads are still active.
    The shared `_in_flight` registry now stores `PendingTrial` positions/labels,
    but still does not retain worker thread handles for joining. The registry
@@ -153,6 +190,19 @@ an independently bounded plotting grid. This was a proposal, not approved work.
 
 ## Validation and environment
 
+Latest validation on 2026-12-18: **all 264 active tests passed** after removing the
+GUI's two-poll idle grace period. Added coverage verifies that the first idle
+poll releases pending Start/Resume controls regardless of a legacy counter value,
+and repeated idle polls leave control keys unchanged. Earlier, eight regressions
+covered configuration-free actions, new-start-only validation/serialization,
+page reachability, metadata-based grid display, and unavailable status polling.
+The earlier Streamlit AppTest smoke check passed with real widgets and mocked
+HTTP responses for unpause-and-run, Pause, failed-state Stop, and rejected empty Start.
+ROADMAP and archive source/documentation hashes match their task-start versions.
+Earlier, two legacy acquisition tests were archived outside the active suite.
+`git diff --check` passed. GUI control logic was tested in isolation from optional
+file-manager imports; no live browser, RabbitMQ, or physical hardware was used.
+
 On 2026-12-16, **all 208 tests passed** after the inherited factory/resume preparation.
 Before the registry migration 148 of 149 tests passed; the stale grid fixture assigned
 `measurement_inprogress` instead of `measurement_in_progress`. It is now fixed
@@ -189,6 +239,11 @@ hardware integration was tested. Expected test warnings include empty-initial-GP
 warnings from gpCAM and logs from intentional invalid-constraint cases.
 
 ## Current work: share core and ROADMAP numerical operations
+
+The extraction history below records earlier lifecycle APIs. The latest-session
+section and user decisions above supersede older mentions of constructor
+`resume`, configuration-bearing `prepare_resume(**configuration)`, automatic
+server execution on resume, or server startup hooks taking `from_pause`.
 
 The user requested incremental refactoring of `Gp.gpcam_optimization_loop()`
 and the passive service's `submit_result()`, preserving each caller's scheduling,
@@ -289,9 +344,10 @@ and grid-cursor separation follow the baseline and are in the working tree):
   uses the same base-constructor configuration path formerly in GpServer, then
   invokes subclass `initialize()` without restarting hardware. Without config it
   rebuilds from current memory. Registry, queue, hardware state, and subclass
-  fields survive. `_resume_prepared` prevents a second model initialization in
-  `run(from_pause=True)` and is consumed by that run. Direct resume still prepares
-  itself when needed. The core HTTP server calls `prepare_resume()` explicitly;
+  fields survive. The 2026-12-18 follow-up removed `_resume_prepared` and the
+  `run(from_pause=True)` API: resume now explicitly prepares and unpauses the
+  object before ordinary `run()`. Readiness guards prevent duplicate model and
+  hardware preparation. The core HTTP server calls `prepare_resume()` explicitly;
   fresh HTTP startup stays asynchronous using `run()`/`prepare_start()` in its
   worker rather than starting hardware inside the Flask request.
 - ROADMAP HTTP and broker startup use the inherited factory. Broker construction
@@ -456,6 +512,396 @@ The single-build regression now observes `GPOptimizer` construction directly.
 All 212 tests pass and `git diff --check` is clean.
 Only continuation item 1 (progress semantics) remains unimplemented from this plan.
 The historical hardware-lifecycle issue 3 above remains deferred.
+
+## Previous session: core method documentation (2026-12-17)
+
+- Updated all 42 explicitly defined `Gp` method docstrings in `pse/gp.py` to
+  the constructor example's multiline format: description, typed `:param`
+  entries for every argument except `self`/`cls`, and a separated `:return:`.
+- Added missing method docstrings and completed constructor parameter coverage.
+  Corrected documentation for `resume=True`, exploration dataframe columns,
+  the measurement result queue, and actual return values. Retained lifecycle,
+  synchronization, pending-trial, and numerical-policy explanations.
+- Preserved the pre-existing uncommitted method reordering, section comments,
+  and other local edits in `pse/gp.py`. This task changes documentation only.
+- Validation: parsed the module, checked complete method parameter/return
+  documentation, and compared syntax trees with docstrings removed against
+  the working copy captured before this task; executable code is unchanged.
+  `git diff --check` passed. The runtime suite was not rerun for documentation
+  changes; the prior suite result at that time was 212 passing tests.
+
+## Previous session: explicit resume and legacy archive (2026-12-18)
+
+- Moved `pse/roadmap/roadmap.py` to `archive/roadmap.py` without changing its
+  contents. Moved its two dedicated acquisition tests alongside it and adjusted
+  their source lookup. `archive/README.md` records their status and optional
+  invocation. The legacy module is outside the installed packages and should
+  be ignored during future core refactors unless the user requests otherwise.
+- Removed `from_pause` entirely from `Gp.run()` and removed `_resume_prepared`.
+  Explicit resume is now `gp.prepare_resume(**configuration)` followed by
+  `gp.run()`. Paused entry returns True without hardware/model/loop work.
+  Execution observes control flags without unpausing; passing no task dictionary
+  retains the existing one. Supplied dictionaries require `cancelled` and `paused`.
+- Constructor reconfiguration preserves the shared control dictionary alongside
+  the registry, result queue, and prepared hardware. `prepare_resume()` asserts
+  pause during preparation and clears it only after successful virtual model
+  initialization. Cancelled objects cannot resume. Failed configuration/model
+  work leaves pause asserted but does not roll back partial changes.
+- The core server binds its control dictionary before resume preparation, then
+  launches ordinary `run(task_dict)`. Its dispatch helpers retain `from_pause`
+  as a server extension hook; that argument no longer reaches `Gp.run()`.
+  Invalid resume preparation returns HTTP 400 without setting cancellation or
+  launching a worker. Runtime worker-launch failure restores pause and returns
+  HTTP 500. Fresh startup remains asynchronous. Core paused status continues
+  to use `idle`, preserving the existing GUI polling contract.
+- GUI resume checks HTTP errors and server refusal messages. Failed resume
+  displays an error and retains paused controls for retry or stop. Existing
+  endpoints and configuration payloads are unchanged.
+- Passive `PSEPointService`/`BrokerGpServer` behavior is unchanged: HTTP unpause
+  retains its optimizer, gates only new point requests, and accepts outstanding
+  results. Existing passive pause/resume/model-retention regressions pass.
+- Updated affected docstrings and both active READMEs. Eleven new regressions
+  cover paused entry in both modes, explicit preparation, control identity,
+  failure/retry, cancellation, retained hardware/model state, stop after invalid
+  resume, worker-launch failure, and GUI request/toggle handling. All 221 active
+  tests pass using the documented phasespace environment. No live hardware or
+  broker testing was performed. Remaining hardware-lifecycle issues stay deferred.
+
+## Previous session: immutable resume and restart policy (2026-12-18)
+
+- `Gp.prepare_resume()` now only unpauses an initialized paused object. It
+  rejects cancelled/uninitialized/unpaused objects and accepts no configuration.
+  The exact model, trained hyperparameters, placeholders, control dictionary,
+  queue, registry, hardware, and iteration accounting remain in memory.
+  `Gp.run(task_dict=None)` still only observes pause state and does no implicit
+  resume. Model readiness guards prevent reconstruction during ordinary resume.
+- Renamed constructor file recovery from `resume` to `restart`, retaining its
+  True default. Added `keep_in_flight=True`. Both flags require actual booleans.
+  All active callers/tests and broker configure payloads use the new name;
+  legacy constructor `resume` is not supported, and HTTP/broker startup explicitly
+  rejects it. Archived code remains untouched and may use older APIs.
+- With `restart=True, keep_in_flight=False`, construction skips saved pending
+  registrations and model initialization rebuilds only completed observations.
+  Phantoms exist only in live `GPOptimizer` data, never in the real `gpCAMstream`.
+  The clean model therefore excludes their placeholders, while preserving real
+  measurements even at identical coordinates. Keeping pending work restores
+  core batch or passive sequential placeholders with the existing policies.
+- Shared `_finish_restart()` commits the new pending snapshot after successful
+  initialization in core and passive implementations, before readiness. It also
+  replaces stale pending files for explicitly fresh `restart=False` runs.
+  Snapshot writes now serialize to a sibling temporary file and atomically
+  replace the previous file. Failed model preparation, serialization, or file
+  replacement preserves the previous snapshot and allows retry.
+- Core HTTP `/resume_pse` requires `{}`, calls `prepare_resume()` without kwargs,
+  retains progress, and starts ordinary `run()`. Passive resume likewise rejects
+  nonempty payloads and retains its existing service/model. New configuration
+  requires stop and `/start_pse` with constructor options. Invalid startup settings
+  now return HTTP 400 in both servers; the GUI checks startup/resume errors.
+- The GUI exposes restart/load-saved and keep-in-flight options. While active or
+  paused, it locks model controls, exploration parameters, candidate-file choice,
+  directory restoration, and File System configuration. Lifecycle transitions
+  rerender the page so locks update immediately. Resume sends only `{}`.
+- Dropping registrations neither cancels external experiments nor restarts worker
+  threads. Late results for unknown IDs are ignored. Protocol Studio's explicit
+  `notify_in_flight` replay still registers a trial again; integrations choosing
+  to abandon trials must omit replay for those IDs. Core stop/restart cannot
+  reconnect the old result queue; retained pending work needs results delivered
+  by the integration. No hardware ownership/join redesign was introduced.
+- Validation: all 235 active unittest tests pass; `git diff --check` is clean.
+  New coverage uses real gpCAM for keep/drop phantoms, observations at identical
+  positions, pending-only restarts, grid statistics, startup after stop, atomic
+  snapshot failure/retry, and broker readiness/late-result handling. GUI logic
+  tests cover empty resume payloads, restart settings, configuration locks,
+  startup failures, and rerenders. No live browser, broker, or hardware was used.
+
+## Previous implementation: separate Resume/Run with automatic GUI continuation (2026-12-18)
+
+- `Gp.prepare_resume()` unpauses and now sets status `ready`, without invoking
+  any loop/model/hardware work. `prepare_start()` also reports ready on success;
+  `run()` sets running when entering execution and reports paused on pause exit
+  or idle after normal shutdown. Direct Python continuation remains explicitly
+  `gp.prepare_resume(); gp.run()` when local loop execution is wanted.
+- Core `POST /resume_pse` accepts only `{}` and never constructs a Thread or
+  calls `run()`. It binds the shared control dictionary and unpauses the retained
+  initialized object. Model identity, hyperparameters, placeholders, queue,
+  registry, progress, and prepared hardware survive unchanged.
+- Added core `POST /run_pse` with `{}` for existing-object loop execution. It
+  rejects missing/cancelled/paused/uninitialized objects, nonempty configuration,
+  and a live worker. `_launch_gp_thread()` serializes launches with an RLock;
+  concurrent Run requests create at most one worker. Launch failure leaves ready
+  state unpaused for retry. This scheduling lock is not a redesign of measurement
+  worker ownership or the deferred hardware failure cleanup.
+- Fresh `/start_pse` still constructs and starts the initial loop asynchronously.
+  It rejects replacement of paused, ready, or hardware-owning objects until Stop.
+  Normal completed runs release hardware and can still be replaced. Stop supports
+  ready objects with no worker and reports idle when finished. Pause releases
+  the launch lock before waiting for the old worker and reports paused afterward.
+- Removed `from_pause` from active server startup hooks as well as the earlier
+  core `run()` API. Server subclasses now override `pse_go(data)` and invoke
+  `start_gp_thread(data, gpobject=YourGpClass)` for startup. The launch helper has
+  no resume responsibility. `/get_status` explicitly reports ready/paused and
+  pausing while a paused worker drains; a live unpaused worker reports running.
+- The GUI retains its existing unpause action. It calls `resume_pse(port)` and
+  then `run_optimization_loop(port)` behind the scenes. If only Run fails, state
+  becomes ready with settings locked and a Retry optimization action (or Stop).
+  Retry sends only `/run_pse`, without attempting to resume the unpaused object
+  again. Status polling can recover ready/running/paused after uncertain requests.
+  Ready is never treated as idle. The monitor no longer infers idle from result
+  counts; lifecycle state comes from the server.
+- Passive ROADMAP Resume remains thread-free and enables external requests.
+  Its inherited `/run_pse` route is explicitly overridden to return HTTP 409;
+  core GUI paired-request behavior is specific to the active core server.
+  Archived legacy code remains untouched.
+- Validation: all 244 active unittest tests pass; `git diff --check` is clean.
+  Added real-model tests for pure resume/file preservation, explicit execution
+  in both modes, ready-state replacement guards, Stop without execution, launch
+  failure/retry, concurrent Run requests, passive execution rejection, and GUI
+  Resume-then-Run/retry orchestration against real Flask handlers. GUI widget and
+  polling tests also cover ready configuration locks. No live browser, broker,
+  or physical hardware was used.
+
+## Latest review: core lifecycle simplification opportunities (2026-12-18)
+
+The user requested a review of core/GUI opportunities enabled by the simpler
+start/restart/pause/resume design and excluded ROADMAP implementation changes.
+No implementation changes were made. Findings were recorded here; existing
+uncommitted/staged work was preserved. The 244-test baseline still passes.
+
+Confirmed correctness gaps (both fixed by the implementation below):
+
+1. `GpServer.stop_pse()` does not participate in the launch lock and clears
+   `self.gpo`/`self.p` after joining without checking their identity. Once the
+   old loop finishes and releases hardware, another Start can clean the old
+   worker and install a new optimizer/worker before Stop returns. The old Stop
+   then drops both new references. A controlled finished-worker join plus a
+   real new execution thread reproduced HTTP 200 startup with the new worker
+   still alive but both server references cleared. Serialize the stop transition
+   and retain/check the captured object's/worker's identity; do not simply hold
+   the lock across an arbitrarily long join. This is core loop ownership, not
+   an implementation of the separately deferred measurement/hardware cleanup.
+2. `adjust_PSE_status()` displays a failure string but leaves GUI state unchanged.
+   A hardware-initialization hook returning False reproduced server failure
+   with GUI still `pending PSE startup`; turning off Run PSE triggered no Stop
+   because `start_stop_optimization()` handles no pending/failure action branch.
+   Ensure failures enter a controllable state with Stop/retry as appropriate,
+   while retaining configuration locks when an optimizer still owns resources.
+
+Simplification opportunities (constructor, Run dispatch, GUI configuration separation, and idle polling are complete):
+
+- **Completed below.** `Gp.__init__()` conditionally preserved the control dictionary, hardware
+  flag, registry, finished-ID set, and queue with `hasattr`. Its pending loader
+  also has an existing-object exclusion. These supported constructor-based
+  resume, which production core no longer invokes. Initialize new-object state
+  plainly and retire the two tests that manually re-call `Gp.__init__()` on an
+  existing object, replacing them with actual pause/resume identity coverage.
+  Keep `_initialized` and `_hardware_prepared`: they represent distinct readiness
+  guarantees and still make repeated preparation safe. Base-class changes need
+  inherited compatibility verification even while ROADMAP source is out of scope.
+- **Completed below.** The outer `while True` in `Gp.run()` handled unpause during loop exit.
+  Server pause/join plus separate Resume/Run prevent that scenario. A single
+  optimizer dispatch can replace the wrapper once the same serialized lifecycle
+  contract is explicit for direct Python callers; do not assume arbitrary direct
+  concurrent flag mutation has been ruled out by the HTTP guard alone.
+- **Completed below.** GUI control rendering validated/converted constructor parameters before
+  all lifecycle actions; the page's optimize-selection guard can also stop
+  rendering before controls. Move configuration validation to actual new startup
+  so Stop/Resume/Run remain usable without locally loaded constructor data.
+  The `st.session_state['gp_iterations']` mirror is now write-only after removal
+  of result-count-based lifecycle inference and can be removed independently.
+- **Completed below.** The two-poll idle grace period for pending startup/resume is obsolete now that
+  successful launch sets running before returning. A first-poll idle after a
+  short completed loop was confirmed to leave the GUI pending and locked. With
+  the 60-second monitor interval, this can add a full extra interval unnecessarily.
+  Trust acknowledged startup plus authoritative server state instead.
+- Request parsing, worker eligibility, and finished-thread cleanup remain combined
+  in `check_post()`, while worker-alive guards repeat in startup/launch helpers.
+  If factoring these, retain the final atomic check at the launch boundary.
+  The GUI Pause wrapper still ignores HTTP errors unlike Start/Resume/Run;
+  Stop was standardized by its earlier fix. Do not merge Resume and Run in the backend.
+
+Targeted reproductions ran entirely in temporary storage with mocked hardware
+hooks/controlled thread scheduling; no real hardware or broker was involved.
+No persistent regression tests were added during this review. Historical
+hardware-failure cleanup and large-grid allocation work remain deferred.
+
+## Previous implementation: Stop ownership and GUI startup-failure recovery (2026-12-18)
+
+The user authorized fixing only review findings 1 and 2, leaving ROADMAP
+untouched. Other review simplifications remain unimplemented.
+
+- Core `GpServer` now has a `_stopping` guard protected by `_worker_lock`.
+  Stop captures its optimizer/worker and marks cancellation/stopping while
+  holding the lock. Joining or hardware shutdown happens outside the lock.
+  HTTP Start/Run/Resume and direct launch hooks reject new work with HTTP 409
+  while Stop is pending; Pause also rejects that transition. `/get_status`
+  reports stopping even if the exiting loop overwrites its stored status as idle.
+- Cleanup releases only the captured object/worker references and reports idle
+  only when no references remain. A delayed Stop cannot discard an externally
+  supplied replacement or overwrite its status. A later Start is allowed once
+  cleanup finishes. Repeated Stop requests report already stopping rather than
+  joining/shutting down twice.
+- Stop's guard is released even when join/shutdown raises. A false shutdown
+  return is treated as failure rather than silently discarding the object.
+  Failed cleanup retains references and reports failure; cancelled objects with
+  retained references can retry Stop. This is not a general fix for GP run-error
+  cleanup or ownership/joining of in-flight measurement threads, which remain
+  deferred. The normal worker-join versus no-worker hardware-shutdown policy
+  otherwise remains as before.
+- GUI polling maps backend failures to a stable `failed` state, shows the error,
+  and rerenders controls once. Repeated error polling does not continually reset
+  toggle keys. Failed-state controls leave Run PSE on so switching it off requests
+  Stop, disable Pause, and keep all configuration locked. Fresh startup must wait
+  for cleanup and backend idle. Backend stopping maps to pending PSE shutdown.
+- GUI Stop now validates HTTP status and recognized success/already-stopping
+  messages. A failed Stop retains failed controls for retry instead of advancing
+  toward idle. Successful Stop followed by idle polling restores configuration
+  editing and permits a fresh start. GUI automatic Resume-then-Run is unchanged.
+- Updated affected docstrings and the core README. Added deterministic Stop tests
+  with a finished old worker whose join return is delayed, an independently
+  replaced optimizer/worker, and failed hardware shutdown retry. GUI regressions
+  exercise actual Flask startup failure/Stop/fresh-start handlers, repeated error
+  polling, failed Stop retry, and response validation. Existing widget tests now
+  also cover failed-state configuration locks.
+- Validation: all 250 active unittest tests pass in the phasespace environment;
+  `git diff --check` is clean. ROADMAP and archive Python/Markdown files were
+  hashed before and after this task and are byte-for-byte unchanged. Tests use
+  simulated/mocked hardware and in-process Flask requests; no live browser,
+  physical hardware, or broker was used.
+
+## Previous implementation: fresh constructor state (2026-12-18)
+
+- Removed constructor-based resume preservation from `Gp.__init__()`. The
+  control dictionary, `_hardware_prepared=False`, pending registry, finished-ID
+  set, and result queue are now initialized unconditionally. `_initialized`
+  remains False at construction; readiness guards in lifecycle methods remain.
+- Removed the existing-object check from pending snapshot restoration. Capture
+  `restart and keep_in_flight` before any missing-results fallback so pending-only
+  recovery still works without a completed GP stream. Completed observations,
+  keep/drop policy, deferred phantom restoration, and atomic snapshot handling
+  are unchanged.
+- Replaced both tests that manually called `Gp.__init__()` on an existing object.
+  Actual `prepare_resume()` now verifies live registry/finished-ID/model/queue/
+  control identity despite a stale disk snapshot, and verifies that a queued
+  result survives unpause and completes its retained trial without model rebuilding.
+- Added a file-restart isolation regression in both GP and grid modes. New objects
+  restore saved trial IDs/labels and real observations but get independent control
+  dictionaries, queues, registries, and readiness/hardware flags; the original
+  paused object and its queued result remain intact.
+- Updated the constructor docstring and core README to distinguish new-instance
+  construction from retained-object resume. No runtime or lifecycle behavior
+  outside this constructor simplification was changed.
+- Validation: all 251 active unittest tests pass, including inherited passive
+  service/factory/restart compatibility tests and pending-only recovery.
+  `git diff --check` is clean. ROADMAP and archive Python/Markdown hashes match
+  their task-start versions; no ROADMAP files were modified. No live hardware,
+  browser, or broker testing was performed.
+
+## Previous implementation: single-dispatch Run (2026-12-18)
+
+- Removed `Gp.run()`'s outer retry loop, completion-flag bookkeeping, and obsolete
+  unpause-during-loop-exit branch. After startup preparation it calls the selected
+  grid or gpCAM loop once, then performs the existing failure/shutdown/status
+  handling. Iteration remains inside each optimizer loop, whose public completion
+  return values are unchanged.
+- Documented serialized direct-Python lifecycle calls in `run()`,
+  `prepare_resume()`, and the core README. Wait for the previous run to return
+  (or join its worker) before unpausing and explicitly calling Run again. No new
+  core threading machinery was introduced; the server already prevents concurrent
+  Resume/Run. GUI automatic Resume-then-Run behavior is unchanged.
+- Kept paused-entry no-op, hardware retention on pause, cancellation cleanup,
+  idempotent preparation, existing handled-failure behavior, and exception
+  propagation. `run()`'s boolean reports execution/cleanup success rather than
+  completion of all optimizer iterations. Deferred hardware failure cleanup
+  remains deferred.
+- The existing unsupported-optimizer check now returns False before startup.
+  Without that early return, removing dispatch bookkeeping would let an unknown
+  optimizer fall through to successful shutdown without running anything.
+- Added four regressions: no retry after an incomplete loop return, explicit
+  second dispatch only after a paused Run returns and Resume is called,
+  cancellation shutdown with control flags retained, and unsupported-optimizer
+  rejection without hardware/model/loop work. Mode-dependent cases cover both
+  grid and gpCAM and verify that resumed execution reuses prepared state.
+- Validation: all 255 active unittest tests pass; `git diff --check` is clean.
+  ROADMAP and archive Python/Markdown hashes match their task-start versions;
+  no ROADMAP files were modified. No live hardware, browser, or broker testing
+  was performed.
+
+## Previous implementation: GUI lifecycle/configuration separation (2026-12-18)
+
+- `start_stop_optimization(kwargs=None)` no longer requires or converts exploration
+  parameters before rendering lifecycle controls. Existing-object Stop, Pause,
+  Resume, and Run ignore startup kwargs and need no local directory/configuration.
+  GUI unpause still automatically sends Resume then Run; ready retry sends only Run.
+- Added `_prepare_startup_configuration()` for actual idle-to-new-start requests.
+  It requires a nonempty dataframe-compatible selection with at least one
+  optimized parameter, serializes records, and applies saved-candidate selection
+  to a copied payload. Missing/invalid selection displays a warning, resets the
+  Run toggle key, and sends no request. Merely viewing idle controls does not
+  validate selection. Detailed optimizer validation remains server-owned.
+- Saved-candidate file choice is displayed only while idle and is applied only
+  to a new-start payload. Removed the write-only `gp_iterations` session mirror;
+  constructor defaults can therefore be used without that redundant GUI field.
+- `run_control()` renders lifecycle actions first for non-idle states and does
+  not read startup settings or build constructor kwargs in those states. Startup
+  editors/options render only while idle when local settings are available.
+  Missing settings/folders no longer prevent control rendering.
+- The Phase Space Explorer page no longer aborts on an empty/unselected parameter
+  table before controls. Setup editing and startup-setting persistence are idle
+  activities only. `start_of_script_business()` initializes state without a
+  folder-readiness stop, allowing status discovery and active-object controls
+  even without local startup data.
+- Grid monitoring no longer reconstructs axes from local `opt_pars`. It uses
+  `axes`/`param_names` from saved grid JSON and falls back to cell indices for
+  missing, malformed, or incompatible metadata. Missing/invalid local directory
+  values skip file display rather than blocking controls. Unavailable status
+  requests preserve lifecycle state and report the connection issue without
+  aborting the page or unlocking configuration.
+- Updated affected docstrings and the core README. Eight new unit regressions
+  cover missing/invalid configuration across lifecycle actions, idle rendering,
+  new-start validation and nonmutating serialization/candidate selection, page
+  reachability, grid metadata/index fallback, and polling failure. The prior
+  settings-widget test now verifies idle construction; active tests verify that
+  no startup settings are accessed at all.
+- Validation: all 263 active unittest tests pass; `git diff --check` is clean.
+  A separate Streamlit AppTest smoke check exercised real toggles and rerenders
+  using the actual lifecycle functions with mocked HTTP responses and no startup
+  config. Unpause-and-run, Pause, failed-state Stop, and empty new-Start rejection
+  passed. ROADMAP and archive Python/Markdown hashes match their task-start
+  versions. No live browser, physical hardware, or broker was used.
+
+## Latest implementation: first-poll server status (2026-12-18)
+
+- Removed the pending Start/Resume idle grace period from `adjust_PSE_status()`
+  and the unused `update_counter` initialization from `GUI/main.py`. Recognized
+  server states now apply on the first successful poll. A loop that completes
+  before polling immediately releases the pending state and configuration locks.
+- A state transition resets the Run/Pause widget keys and requests a rerender;
+  repeated identical statuses leave those keys unchanged. Existing readiness,
+  pause, stopping, failure, and unavailable-status handling remains in place.
+  GUI unpause still sends Resume followed by Run.
+- Updated the status docstring and core README. Regression coverage exercises
+  first-poll idle after Start and Resume, including stale legacy counter values,
+  and verifies that a second idle poll does not reset controls again.
+- Validation: all 264 active unittest tests pass; `git diff --check` is clean.
+  ROADMAP and archive Python/Markdown hashes match their task-start versions.
+  No live browser, physical hardware, or broker testing was performed for this task.
+
+## ROADMAP compatibility verification (2026-12-18)
+
+- Reviewed the passive service's inherited constructor/factory and server route
+  overrides against the recent lifecycle changes. No regression was found.
+  ROADMAP keeps its own passive Pause/Resume and rejects local Run; removing
+  core loop retries and GUI idle polling grace does not introduce a local loop.
+- All 21 ROADMAP-specific tests and the full 264-test suite pass. The full suite
+  also exercises passive initialization, file recovery, pending placeholders,
+  registry ownership, and broker configuration in shared test modules.
+- An additional temporary smoke check used real `BrokerGpServer` Flask routes
+  and `PSEPointService` with AMQP startup mocked. For grid and gpCAM, with both
+  keep/drop policies, Start, point request, Pause, result submission while paused,
+  Resume without model replacement, rejected local Run, Stop, and file restart
+  passed. Completed data survived and pending recovery followed the selected policy.
+- No implementation files were changed for this verification. Live RabbitMQ,
+  Protocol Studio, and the archived legacy hardware implementation were not tested.
 
 ## Context to read next
 

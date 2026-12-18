@@ -114,8 +114,8 @@ class TestGridAggregation(unittest.TestCase):
 
 
 class TestGridAggregationIntegration(unittest.TestCase):
-    def make_gp(self, directory, cls=Gp, resume=False):
-        return cls(exp_par=PARAMETERS, storage_path=directory, optimizer='grid', resume=resume)
+    def make_gp(self, directory, cls=Gp, restart=False):
+        return cls(exp_par=PARAMETERS, storage_path=directory, optimizer='grid', restart=restart)
 
     def test_core_and_roadmap_use_same_policy_and_complete_rejected_trials(self):
         for cls in (Gp, broker_worker.PSEPointService):
@@ -149,7 +149,7 @@ class TestGridAggregationIntegration(unittest.TestCase):
             gp.gridsearch_record_observation((0,), 10., 4.)
             gp.gridsearch_record_observation((0,), 12., 1.)
             gp.results_io()
-            loaded = self.make_gp(directory, resume=True)
+            loaded = self.make_gp(directory, restart=True)
             self.assertEqual(loaded.n_iter[0], 2)
             loaded.gridsearch_record_observation((0,), 11., 9.)
             weights = 1. / np.array([4., 1., 9.])
@@ -171,7 +171,7 @@ class TestGridAggregationIntegration(unittest.TestCase):
                     del data['aggregation']
                     filename.write_text(json.dumps(data))
                 with self.assertLogs('pse.gp', level='WARNING'):
-                    loaded = self.make_gp(directory, resume=True)
+                    loaded = self.make_gp(directory, restart=True)
                 self.assertEqual(loaded.results[0], 3.)
                 self.assertEqual(loaded.variances[0], 1.)
                 np.testing.assert_array_equal(loaded.n_iter, [1., 0.])
@@ -190,7 +190,7 @@ class TestGridAggregationIntegration(unittest.TestCase):
             filename.write_text(json.dumps(data))
 
             with self.assertRaisesRegex(ValueError, 'Unsupported grid aggregation'):
-                self.make_gp(directory, resume=True)
+                self.make_gp(directory, restart=True)
 
 
 if __name__ == '__main__':

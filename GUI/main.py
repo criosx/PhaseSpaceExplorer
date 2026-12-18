@@ -32,7 +32,6 @@ if 'first_intialization' not in st.session_state:
     # force rerendering of toggle widgets
     st.session_state['rpse_key'] = str(uuid.uuid4())
     st.session_state['ppse_key'] = str(uuid.uuid4())
-    st.session_state['update_counter'] = 0
     app_functions_dir = os.path.join(str(Path(__file__).parent), 'pse')
     st.session_state['app_functions_dir'] = app_functions_dir
 

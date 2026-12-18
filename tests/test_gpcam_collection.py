@@ -16,7 +16,7 @@ class TestGpCAMCollection(unittest.TestCase):
         self.gp = Gp(
             exp_par=[dict(name='x', type='parameter', value=0., lower_opt=0.,
                           upper_opt=1., step_opt=.5, optimize=True)],
-            storage_path=directory.name, resume=False, gpcam_iterations=4,
+            storage_path=directory.name, restart=False, gpcam_iterations=4,
             train_global_every=2,
         )
         gp = self.gp

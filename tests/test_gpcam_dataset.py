@@ -24,7 +24,7 @@ class TestGpCAMDataset(unittest.TestCase):
             exp_par=[dict(name=name, type='parameter', value=0., lower_opt=0.,
                           upper_opt=1., step_opt=1., optimize=True)
                      for name in ('x', 'y')],
-            storage_path=directory.name, resume=False, optimizer=optimizer,
+            storage_path=directory.name, restart=False, optimizer=optimizer,
             gpcam_init_dataset_size=2, train_global_every=10,
         )
         gp.task_dict.update(status='running')

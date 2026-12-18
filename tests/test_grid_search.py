@@ -34,7 +34,7 @@ class TestGridSearch(unittest.TestCase):
         for represent in representations:
             with self.subTest(representation=represent), tempfile.TemporaryDirectory() as directory:
                 gp = Gp(exp_par=parameters, storage_path=directory, optimizer='grid',
-                        miniter=2, resume=False)
+                        miniter=2, restart=False)
 
                 def measure(optpars, it_label, entry, queue):
                     entry['value'] = represent(optpars['x'] + 10 * optpars['y'])
@@ -59,7 +59,7 @@ class TestGridSearch(unittest.TestCase):
                 shutdown.assert_called_once_with()
 
                 loaded = Gp(exp_par=parameters, storage_path=directory,
-                            optimizer='grid', miniter=2, resume=True)
+                            optimizer='grid', miniter=2, restart=True)
                 np.testing.assert_array_equal(loaded.results, gp.results)
                 np.testing.assert_array_equal(loaded.variances, gp.variances)
                 np.testing.assert_array_equal(loaded.n_iter, gp.n_iter)

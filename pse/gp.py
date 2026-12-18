@@ -16,6 +16,7 @@ from scipy.interpolate import NearestNDInterpolator
 import time
 from dataclasses import dataclass
 from uuid import uuid4
+from tempfile import NamedTemporaryFile
 
 matplotlib.use('Agg')
 
@@ -191,11 +192,15 @@ class PendingTrial:
 class Gp:
     @classmethod
     def create_initialized(cls, **kwargs):
-        """Construct a ready instance using its complete subclass lifecycle.
+        """
+        Construct a ready instance using its complete subclass lifecycle.
 
         Hardware readiness precedes model initialization. Default hardware hooks
         treat externally managed hardware as ready; active subclasses implement
         physical setup. An instance is returned only after success.
+        :param kwargs: (any) Constructor keyword arguments forwarded to this class, including subclass options.
+
+        :return: (Gp or subclass) Fully constructed instance after successful hardware and model preparation.
         """
         instance = cls(**kwargs)
         try:
@@ -215,6 +220,10 @@ class Gp:
             raise
         return instance
 
+    # ---------------------------------------------------------------------------------
+    # initialization routines
+    # ---------------------------------------------------------------------------------
+
     def __init__(self,
                  exp_par,
                  storage_path=None,
@@ -226,31 +235,54 @@ class Gp:
                  miniter=1,
                  optimizer='gpcam',
                  parallel_measurements=1,
-                 resume=True,
+                 restart=True,
                  signal_estimate=10,
                  show_support_points=True,
                  train_global_every=None,
                  gp_discrete_points=None,
-                 project_name=''):
+                 project_name='',
+                 keep_in_flight=True):
         """
-        Initialize the GP class.
-        :param exp_par: (Pandas dataframe or json or dict) Exploration parameter dataframe with rows: "name", "type",
-                        "value", "lower_opt", "upper_opt", "step_opt"
-                        'type' refers hereby to what kind of optimization parameter such as 'parameter' or 'compound'
-                        it is. This identifier might in future be used to modify, for example, the shape of the search
-                        space.
-        :param optimizer: (string) Optimizer name 'gpcam', 'gpCAM' (redundant), or 'grid'
-        :param gp_discrete_points: (ndarray or list) of shape V x D, where D is the length of the input vector that
-                                   defines the grid of possible measurement points. If gp_discrete points is provided,
-                                   there still needs to be an exp_par dataframe for plotting and naming.
-                                   (string or PathLike) A filename of a packed JSON
-                                   file that contains the discrete points, if the string value is 'default file', the
-                                   default filename /evaluation_points.json is used.
-                                   (None) Discrete points are not used.
-                                   Discrete points must be a nonempty finite numeric V x D array.
-        :param resume: (bool, default False) loads previous results from the storage path.
-        :param signal_estimate: (float) estimated max signal (max - min) for gp hyperparameter setting
+        Initialize a new optimizer's configuration and execution state.
+        Optionally load saved observations and pending trials for a file-based restart.
+        Use prepare_resume() to unpause a retained object; do not re-call this constructor.
+        Model and hardware preparation are performed separately by the lifecycle methods.
+        :param exp_par: (pandas.DataFrame or dict or dataframe-compatible data) Exploration parameters with columns "name",
+                        "type", "value", "optimize", "lower_opt", "upper_opt", and "step_opt". Only rows with
+                        optimize=True are explored. Optional "scale" defaults to "linear"; "log" and "logistic"
+                        are also supported. The "type" column identifies parameters such as "parameter" or "compound".
+        :param storage_path: (string or PathLike or None, default None) Project directory for results and plots.
+                             None uses the current working directory.
+        :param acq_func: (string or callable, default "variance") Acquisition function passed to gpCAM.
+        :param gpcam_iterations: (int, default 50) Target number of gpCAM measurements, including the initial dataset.
+        :param gpcam_init_dataset_size: (int, default 20) Number of initial measurements before acquisition-driven selection.
+        :param gpcam_step: (int, default 1) Stored GP step setting; currently unused by the core loop.
+        :param keep_plots: (bool, default False) Save numbered plot files rather than overwrite existing plots.
+        :param miniter: (int, default 1) Minimum number of retained observations requested per grid cell.
+        :param optimizer: (string, default "gpcam") Optimizer name: "gpcam", "gpCAM" (alias), or "grid".
+        :param parallel_measurements: (int, default 1) Maximum number of measurements dispatched concurrently.
+        :param restart: (bool, default True) Load saved observations from storage_path when available.
+                        False starts with no previous observations. This option does not unpause a live object.
+        :param signal_estimate: (float, default 10) Estimated signal range (maximum minus minimum) used for GP settings.
+        :param show_support_points: (bool, default True) Include measured support points in gpCAM prediction plots.
+        :param train_global_every: (int or None, default None) Number of real observations between global training steps.
+                                   None uses parallel_measurements.
+        :param gp_discrete_points: (ndarray or list or string or PathLike or None, default None) Nonempty finite numeric
+                                   V x D candidate array, where D is the number of optimized parameters. A filename loads
+                                   a packed JSON array; "default file" loads evaluation_points.json from storage_path.
+                                   None uses the generated evaluation grid and continuous acquisition bounds. Exploration
+                                   parameters are still required for parameter names and plotting.
+        :param project_name: (string, default "") Project name retained on this object for use by callers.
+        :param keep_in_flight: (bool, default True) Restore saved pending registrations when restarting.
+                               False drops pending trials and their model placeholders while retaining completed
+                               observations. After successful initialization the pending snapshot is replaced.
+                               Measurement jobs are neither restarted nor cancelled by this option.
+
+        :return: no return value
         """
+        if not isinstance(restart, bool) or not isinstance(keep_in_flight, bool):
+            raise ValueError("restart and keep_in_flight must be booleans.")
+        self._reset_pending_snapshot = not restart or not keep_in_flight
         self.acq_func = acq_func
         self.gpcam_iterations = gpcam_iterations
         self.gpcam_init_dataset_size = gpcam_init_dataset_size
@@ -268,8 +300,7 @@ class Gp:
         self.show_support_points = show_support_points
         self.project_name = project_name
 
-        # status dict of the type {"status": "running", "progress": "0%", "cancelled": False}
-        self.task_dict = {}
+        self.task_dict = {'cancelled': False, 'paused': False}
         if train_global_every is not None:
             self.train_global_every = train_global_every
         else:
@@ -278,9 +309,7 @@ class Gp:
 
         self.my_ae = None
         self._initialized = False
-        self._resume_prepared = False
-        if not hasattr(self, '_hardware_prepared'):
-            self._hardware_prepared = False
+        self._hardware_prepared = False
 
         # directory for storing results
         if storage_path is None:
@@ -337,25 +366,21 @@ class Gp:
                 axis = [row.lower_opt + i * row.step_opt for i in range(steps)]
             self.axes.append(axis)
 
-        # A process restart can recover saved registrations. Same-object resume
-        # instead keeps the authoritative live registry and its existing queue.
-        restore_pending = resume and not hasattr(self, '_in_flight')
-        # result queue for communicating with the measurement processes
-        # The core server reinitializes this object on resume. Keep registrations
-        # and the queue receiving results from measurements already dispatched.
-        if not hasattr(self, '_in_flight'):
-            self._in_flight: dict[str, PendingTrial] = {}
-        if not hasattr(self, '_finished_trial_ids'):
-            self._finished_trial_ids: set[str] = set()
-        if not hasattr(self, 'measurement_results_queue'):
-            self.measurement_results_queue = Queue()
+        # A restart reconstructs the model from completed observations. Restore
+        # pending identities only when requested; initialize() adds their phantoms.
+        # Retain this request even if no completed-observation file exists yet.
+        restore_pending = restart and keep_in_flight
+        self._in_flight: dict[str, PendingTrial] = {}
+        self._finished_trial_ids: set[str] = set()
+        # Result queue for communicating with measurement workers.
+        self.measurement_results_queue = Queue()
 
         # initialize new run if result dir is empty
-        if resume and not os.listdir(path.join(self.spath, 'results')):
-            resume = False
+        if restart and not os.listdir(path.join(self.spath, 'results')):
+            restart = False
 
         if self.optimizer == 'grid':
-            if not resume:
+            if not restart:
                 self.results = np.full(self.steplist, np.nan)
                 self.variances = np.full(self.steplist, np.nan)
                 self.n_iter = np.zeros(self.steplist)
@@ -383,12 +408,12 @@ class Gp:
 
             self.hyper_bounds = None
 
-            if resume:
+            if restart:
                 try:
                     self.results_io(load=True)
                 except FileNotFoundError:
-                    resume = False
-            if not resume:
+                    restart = False
+            if not restart:
                 columns = ['parameter names', 'position', 'value', 'variance', 'mutual information', 'itlabel', 'trial_id']
                 self.gpCAMstream = pd.DataFrame(columns=columns)
                 self.gp_iteration = 0
@@ -400,12 +425,16 @@ class Gp:
             self.iterations_inprogress_load_from_file()
 
     def initialize(self):
-        """Prepare model state after construction or configuration resume.
+        """
+        Prepare model state after construction or file-based restart.
 
         Construction loads configuration, observations, and pending registrations.
         This separate phase creates the optimizer and restores pending model
-        state. Grid mode needs no model. Hardware, training, outputs, and saving
-        remain with callers. Failed initialization can be retried.
+        state. Grid mode needs no model. Successful fresh/drop initialization
+        commits its pending snapshot. Hardware, training, other outputs, and
+        observation persistence remain with callers. Failed initialization can be retried.
+
+        :return: no return value
         """
         if self._initialized:
             return
@@ -415,9 +444,175 @@ class Gp:
             if self._in_flight and len(self.gpCAMstream):
                 self.gpcam_add_pending_observations(
                     [trial.position for trial in self._in_flight.values()])
+        self._finish_restart()
         self._initialized = True
 
+    def _finish_restart(self):
+        """
+        Persist a fresh pending snapshot after successful model preparation.
+        Dropped trials never enter the rebuilt model, so their temporary
+        observations cannot survive restart. Real observations remain unchanged.
+        Failed preparation leaves the previous pending snapshot untouched.
+
+        :return: no return value
+        """
+        if self._reset_pending_snapshot:
+            self.iterations_inprogress_save_to_file()
+            self._reset_pending_snapshot = False
+
+    def prepare_start_hardware(self):
+        """
+        Prepare active hardware once before model initialization.
+
+        :return: (bool) True if hardware is already prepared or preparation succeeds, False otherwise.
+        """
+        if not self._hardware_prepared:
+            if not self.gp_hardware_initialization():
+                return False
+            self._hardware_prepared = True
+        return True
+
+    def prepare_start(self):
+        """
+        Prepare execution while preserving hardware-before-model ordering.
+        Already prepared hardware and initialized model state are reused.
+        Successful preparation leaves status ready without starting a loop.
+
+        :return: (bool) True after successful preparation, False if hardware preparation fails.
+                 Model initialization errors propagate to the caller.
+        """
+        if not self.prepare_start_hardware():
+            self.task_dict['status'] = 'failure - could not initialize hardware'
+            return False
+        self.task_dict['status'] = 'running'
+        self.initialize()
+        self.task_dict['status'] = 'ready'
+        return True
+
+    def prepare_resume(self):
+        """
+        Unpause an initialized optimizer without changing its configuration or model.
+        Retain hardware, hyperparameters, pending placeholders, the result queue,
+        and the shared control dictionary. Set status to ready; call run()
+        separately to continue execution.
+        Direct callers must wait for the previous run() call to exit before resuming.
+        Stop and construct a new object with restart=True to change configuration.
+        Canceled, unpaused, or uninitialized objects cannot be resumed.
+
+        :return: no return value
+        """
+        if self.task_dict['cancelled']:
+            raise ValueError('Cannot resume a cancelled optimization.')
+        if not self.task_dict['paused']:
+            raise ValueError('Optimization is not paused.')
+        if not self._initialized:
+            raise ValueError('Cannot resume an optimizer that has not been initialized.')
+        self.task_dict['paused'] = False
+        self.task_dict['status'] = 'ready'
+
+    def gp_hardware_initialization(self):
+        """
+        Method to be implemented in each subclass that initializes the measurement hardware.
+
+        :return: (bool) True on success; subclasses return False on initialization failure.
+        """
+        return True
+
+    def gp_hardware_shutdown(self):
+        """
+        Method to be implemented in each subclass that shuts down the measurement hardware.
+
+        :return: (bool) True on success; subclasses return False on shutdown failure.
+        """
+        return True
+
+    def gpcam_init_ae(self, just_gpcamstream=False):
+        """
+        Load stream data, creating or clearing the optimizer as needed.
+
+        Stream-only refreshes preserve current hyperparameters. An empty stream
+        clears real and temporary optimizer data without passing empties to tell().
+        Full initialization creates a fresh optimizer with the default settings.
+        :param just_gpcamstream: (bool, default False) Refresh data using current hyperparameters when True.
+                                 False creates a fresh optimizer and computes initial hyperparameters and bounds.
+
+        :return: no return value
+        """
+        # gpCam stream from Pandas dataframe columns to numpy
+        x = self.gpCAMstream['position'].to_numpy()
+        if x.size != 0 and x.dtype == object:
+            x = np.stack(x)
+        y = self.gpCAMstream['value'].to_numpy()
+        v = self.gpCAMstream['variance'].to_numpy()
+
+        # inherit previous or compute new hyperparameters
+        if just_gpcamstream:
+            if self.my_ae.x_data is None:
+                hyperparameters = self.my_ae.init_hyperparameters
+            else:
+                hyperparameters = self.my_ae.get_hyperparameters()
+            hyperpars = np.array(hyperparameters, copy=True)
+        else:
+            # Compute Input Ranges
+            parlimits = self.exp_par[['lower_opt', 'upper_opt', 'step_opt']].to_numpy()
+            ranges = [p[1] - p[0] for p in parlimits]
+
+            # Adjust Length Scales
+            #     A good starting point for each length scale is ~20–30% of the input range
+            #     A good bound is typically [1% to 100%][1% to 100%] of the input range
+            length_scale_init = [0.2 * r for r in ranges]
+            length_scale_bounds = [(0.01 * r, r * 100) for r in ranges]
+
+            # Amplitude (signal variance) and Noise
+            # These don’t depend on the input range but on the output scale of your function.
+            # If you have rough estimates of the function's values:
+            #     Use amplitude_init ≈ std(f(x))
+            #     Use noise_init ≈ measurement error variance (or small, if deterministic)
+            amplitude_init = 0.1 * self.signal_estimate ** 2
+            amplitude_bounds = (1e-2, self.signal_estimate ** 2)
+            # noise_init = 1e-6
+            # noise_bounds = (1e-8, 1e-2)
+
+            hyperpars = np.array([amplitude_init] + length_scale_init)
+            self.hyper_bounds = np.array([amplitude_bounds] + length_scale_bounds)
+
+        # initialize new Optimizer object
+        # gpCAM cannot use tell() to create an empty dataset. Therefore, recreate it.
+        if not just_gpcamstream or len(x) == 0:
+            self.my_ae = GPOptimizer(
+                init_hyperparameters=hyperpars,
+                gp2Scale=False,
+                calc_inv=False,
+                ram_economy=False,
+                args=None
+            )
+
+        # tell gpCAM stream data to optimizer
+        if len(x) >= 1:
+            # use any previously computed results
+            x = np.atleast_1d(x)
+            y = np.atleast_1d(y)
+            v = np.atleast_1d(v)
+            self.gp_iteration = len(x)
+            # tell the optimizer the data that was already collected
+            self.my_ae.tell(x, y, v, append=False)
+        else:
+            self.gp_iteration = 0
+
+        return
+
+    # ---------------------------------------------------------------------------------
+    # core optimization routines
+    # ---------------------------------------------------------------------------------
+
     def _set_discrete_evaluation_points(self, points):
+        """
+        Validate and store discrete candidates for prediction and acquisition.
+        :param points: (array-like) Nonempty finite numeric V x D candidate array with one column per
+                       optimized parameter. Invalid shapes or values raise ValueError.
+
+        :return: no return value
+        """
         message = (
             "gp_discrete_points must be a nonempty finite numeric array of shape "
             f"(number of points, {len(self.exp_par)} optimized parameters)."
@@ -432,23 +627,23 @@ class Gp:
 
         # Prediction needs a V x D array for shape checks and indexed sampling.
         # gpCAM ask() instead requires a list of 1-D arrays for discrete points;
-        # passing an ndarray there would mean continuous search bounds.
+        # passing a ndarray there would mean continuous search bounds.
         self.gp_evaluation_points = points
         self.gp_discrete_points = [row for row in points]
 
 
     def do_measurement(self, optpars, it_label, entry, q):
         """
-        This function performs the actual measurement and needs to be implemented in each subclass. Here, a test
-        function providing virtual data is provided
-        :param optpars: specific set of parameters for the measurement
-        :param it_label: a label for the current iteration
-        :param entry: (dict) the record without the results that will be deposited in the result queue
-                      dict keys: 'parameter names' (list(str)), 'position': (list),
-                     'trial_id': (str), 'itlabel': (int), 'value': float, 'variance': float.
-                     Preserve trial_id when returning the completed entry.
-        :param q: (multiprocessing.Queue) the result queue
-        :return: (result, variance) measurement result
+        Perform a simulated noisy Ackley measurement and enqueue the completed record.
+        Subclasses override this method to measure with hardware and must enqueue the
+        completed entry while preserving its trial_id.
+        :param optpars: (dict) Parameter names mapped to values for this measurement.
+        :param it_label: (any) Label identifying the current iteration.
+        :param entry: (dict) Result record with "parameter names", "position", "trial_id", "itlabel", "value",
+                      and "variance". Set the result fields and preserve trial_id when placing it in q.
+        :param q: (queue.Queue) Queue receiving the completed result record.
+
+        :return: (tuple) Measurement value and variance as (result, variance).
         """
 
         def ackley_nd(x, a=20, b=0.2, c=2 * np.pi):
@@ -498,91 +693,14 @@ class Gp:
 
         return result, variance
 
-    def gp_hardware_initialization(self):
-        """
-        Method to be implemented in each subclass that initializes the measurement hardware.
-        :return: (bool) True if successful, False otherwise.
-        """
-        return True
-
-    def gp_hardware_shutdown(self):
-        """
-        Method to be implemented in each subclass that shuts down the measurement hardware.
-        :return: (bool) True if successful, False otherwise.
-        """
-        return True
-
-    def gpcam_init_ae(self, just_gpcamstream=False):
-        """Load stream data, creating or clearing the optimizer as needed.
-
-        Stream-only refreshes preserve current hyperparameters. An empty stream
-        clears real and temporary optimizer data without passing empties to tell().
-        Full initialization creates a fresh optimizer with the default settings.
-        """
-        # gpCam stream from Pandas dataframe columns to numpy
-        x = self.gpCAMstream['position'].to_numpy()
-        if x.size != 0 and x.dtype == object:
-            x = np.stack(x)
-        y = self.gpCAMstream['value'].to_numpy()
-        v = self.gpCAMstream['variance'].to_numpy()
-
-        # inherit previous or compute new hyperparameters
-        if just_gpcamstream:
-            if self.my_ae.x_data is None:
-                hyperparameters = self.my_ae.init_hyperparameters
-            else:
-                hyperparameters = self.my_ae.get_hyperparameters()
-            hyperpars = np.array(hyperparameters, copy=True)
-        else:
-            # Compute Input Ranges
-            parlimits = self.exp_par[['lower_opt', 'upper_opt', 'step_opt']].to_numpy()
-            ranges = [p[1] - p[0] for p in parlimits]
-
-            # Adjust Length Scales
-            #     A good starting point for each length scale is ~20–30% of the input range
-            #     A good bound is typically [1% to 100%][1% to 100%] of the input range
-            length_scale_init = [0.2 * r for r in ranges]
-            length_scale_bounds = [(0.01 * r, r*100) for r in ranges]
-
-            # Amplitude (signal variance) and Noise
-            # These don’t depend on the input range but on the output scale of your function.
-            # If you have rough estimates of the function's values:
-            #     Use amplitude_init ≈ std(f(x))
-            #     Use noise_init ≈ measurement error variance (or small, if deterministic)
-            amplitude_init = 0.1 * self.signal_estimate ** 2
-            amplitude_bounds = (1e-2, self.signal_estimate ** 2)
-            # noise_init = 1e-6
-            # noise_bounds = (1e-8, 1e-2)
-
-            hyperpars = np.array([amplitude_init] + length_scale_init)
-            self.hyper_bounds = np.array([amplitude_bounds] + length_scale_bounds)
-
-        # initialize new Optimizer object
-        # gpCAM cannot use tell() to create an empty dataset. Therefore, recreate it.
-        if not just_gpcamstream or len(x) == 0:
-            self.my_ae = GPOptimizer(
-                init_hyperparameters=hyperpars,
-                gp2Scale=False,
-                calc_inv=False,
-                ram_economy=False,
-                args=None
-            )
-
-        # tell gpCAM stream data to optimizer
-        if len(x) >= 1:
-            # use any previously computed results
-            x = np.atleast_1d(x)
-            y = np.atleast_1d(y)
-            v = np.atleast_1d(v)
-            self.gp_iteration = len(x)
-            # tell the optimizer the data that was already collected
-            self.my_ae.tell(x, y, v, append=False)
-        else:
-            self.gp_iteration = 0
-
-        return
 
     def gpcam_load_discrete_evaluation_points(self, filename):
+        """
+        Load packed JSON candidates and update both prediction and acquisition points.
+        :param filename: (string or PathLike) Packed JSON file containing a nonempty finite numeric V x D array.
+
+        :return: no return value
+        """
         with open(filename, 'r') as file:
             packed = json.load(file)
         # Loading after construction must update both views, just like list or
@@ -590,10 +708,17 @@ class Gp:
         self._set_discrete_evaluation_points(unpack(packed))
 
     def register_trial(self, position, itlabel=None, trial_id=None):
-        """Register requested work, or idempotently restore its existing ID.
+        """
+        Register requested work to self._in_flight, or idempotently restore its existing ID.
 
         Callers provide synchronization, as for other model operations. Positions
         are copied so later hardware updates cannot alter the requested point.
+        :param position: (array-like) One finite coordinate per optimized parameter; stored as an immutable copy.
+        :param itlabel: (any, default None) Optional storage or iteration label for the requested measurement.
+        :param trial_id: (string or None, default None) Nonempty trial identity to restore, or None to generate a UUID.
+                         Matching pending registrations are idempotent; conflicting or completed identities raise ValueError.
+
+        :return: (string) Identity of the registered or restored trial.
         """
         trial_id = str(uuid4()) if trial_id is None else trial_id
         if not isinstance(trial_id, str) or not trial_id:
@@ -605,6 +730,7 @@ class Gp:
             raise ValueError('Cannot register a finished trial ID: ' + trial_id)
         if self.optimizer == 'gpcam' and trial_id in self.gpCAMstream['trial_id'].values:
             raise ValueError('Cannot register an observed trial ID: ' + trial_id)
+
         existing = self._in_flight.get(trial_id)
         if existing is not None:
             if not np.array_equal(existing.position, position) or (itlabel is not None and existing.itlabel != itlabel):
@@ -615,20 +741,30 @@ class Gp:
         return trial_id
 
     def complete_trial(self, trial_id):
-        """Retire one pending trial; return its record, or None for an unknown ID."""
+        """
+        Retire one pending trial; return its record, or None for an unknown ID.
+        :param trial_id: (string) Identity of the pending trial to retire.
+
+        :return: (PendingTrial or None) Retired record, or None if the identity is not pending.
+        """
         trial = self._in_flight.pop(trial_id, None)
         if trial is not None:
             self._finished_trial_ids.add(trial_id)
         return trial
 
     def gpcam_record_observation(self, result):
-        """Append a real observation and replace the model's data from the stream.
+        """
+        Append a real observation and replace the model's data from the stream.
 
         Uses the existing observation-record format, including caller metadata.
         The optimizer must already exist. Rebuilding removes temporary pending
         observations and resets gp_iteration to the number of real observations.
         Callers own pending-trial bookkeeping and restoration, training, and
         persistence; callers sharing a model must also provide synchronization.
+        :param result: (dict) Completed stream record containing a distinct nonempty "trial_id", "position",
+                       "value", "variance", and any stream metadata supplied by the caller.
+
+        :return: no return value
         """
         if not isinstance(result['trial_id'], str) or not result['trial_id']:
             raise ValueError('Observation trial ID must be a nonempty string.')
@@ -638,7 +774,8 @@ class Gp:
         self.gpcam_init_ae(just_gpcamstream=True)
 
     def gpcam_replace_dataset(self, data_points):
-        """Replace real observations from parameter-name records and reload data.
+        """
+        Replace real observations from parameter-name records and reload data.
 
         Records contain ``trial_id``, ``parameters``, ``value``, and optional ``variance``.
         Preserve the existing replacement defaults: absent parameters become
@@ -650,6 +787,10 @@ class Gp:
         An empty replacement creates a data-free optimizer, preserving current
         hyperparameters, and resets the stream and iteration count. Pending
         trials remain the caller's responsibility.
+        :param data_points: (iterable of dict) Replacement records with distinct nonempty "trial_id", a "parameters"
+                            mapping, "value", and optional "variance". An empty iterable clears the real dataset.
+
+        :return: no return value
         """
         self.gpCAMstream = self.gpCAMstream.iloc[0:0].copy()
         trial_ids = set()
@@ -676,12 +817,17 @@ class Gp:
         self.gpcam_init_ae(just_gpcamstream=True)
 
     def gpcam_add_pending_observations(self, points):
-        """Append temporary posterior-mean observations for supplied positions.
+        """
+        Append temporary posterior-mean observations for supplied positions.
 
         Accept a single position or a batch with one position per row. Means
         are evaluated for the whole batch before appending it to the optimizer.
         The optimizer must already have data. Callers own pending-point tracking,
         synchronization, and training; the real observation stream is unchanged.
+        :param points: (array-like) Single position of length D or batch of shape V x D. Empty input is ignored.
+                       Placeholder variance is signal_estimate * 1e-7.
+
+        :return: no return value
         """
         points = np.atleast_2d(points)
         if points.size == 0:
@@ -691,10 +837,13 @@ class Gp:
         self.my_ae.tell(points, pred_mean, pred_var, append=True)
 
     def gpcam_record_diagnostics(self):
-        """Record current hyperparameters and mutual information on the last row.
+        """
+        Record current hyperparameters and mutual information on the last row.
 
         Requires a nonempty observation stream. Callers decide when to train
         and predict, and own plotting, persistence, and error handling.
+
+        :return: no return value
         """
         hypars = self.my_ae.get_hyperparameters().tolist()
         for i, val in enumerate(hypars):
@@ -702,18 +851,27 @@ class Gp:
         self.gpCAMstream.at[self.gpCAMstream.index[-1], 'mutual information'] = self.mutual_information_gpcam
 
     def gpcam_refresh_outputs(self):
-        """Predict, record diagnostics on the last observation, and plot.
+        """
+        Predict, record diagnostics on the last observation, and plot.
 
         Requires a model with data and a nonempty real observation stream.
         Callers own training, status, synchronization, and persistence. Errors
         propagate so each caller retains its existing failure policy.
+
+        :return: no return value
         """
         self.gpcam_prediction()
         self.gpcam_record_diagnostics()
         self.plot_results()
 
     def gpcam_collect_measurement(self, gpcam_initialized=False):
-        """Retrieve one queued result and process it with the core loop policy."""
+        """
+        Retrieve one queued result and process it with the core loop policy.
+        :param gpcam_initialized: (bool, default False) Enable training and output updates after initial sampling.
+                                  Updates may be deferred while further results remain queued.
+
+        :return: no return value
+        """
         result = self.measurement_results_queue.get()
         self.gpcam_process_measurement(
             result,
@@ -724,7 +882,8 @@ class Gp:
 
     def gpcam_process_measurement(self, result, gpcam_initialized=False,
                                  has_pending_results=None):
-        """Process a completed observation using core bookkeeping and outputs.
+        """
+        Process a completed observation using core bookkeeping and outputs.
 
         No queue is read here. The optional has_pending_results callback is
         checked after recording the result and updating pending work/progress,
@@ -732,6 +891,13 @@ class Gp:
         global training and defer training, outputs, and persistence. Direct
         callers can omit it to process without deferral. The result must carry a
         registered trial_id. Unknown/finished IDs are ignored. Errors propagate.
+        :param result: (dict) Completed observation containing a registered "trial_id", "position", "value",
+                       "variance", and stream metadata.
+        :param gpcam_initialized: (bool, default False) Enable pending placeholders, training, and output updates.
+        :param has_pending_results: (callable or None, default None) Zero-argument callback reporting whether more results await
+                                    processing. True defers training, outputs, and persistence; None disables deferral.
+
+        :return: no return value
         """
         trial_id = result['trial_id']
         if trial_id not in self._in_flight:
@@ -776,7 +942,8 @@ class Gp:
 
     def gpcam_sample_initial_point(self, candidate_points=None, excluded_points=None,
                                    max_attempts=10, resample_on_exhaustion=False):
-        """Draw an initial candidate, avoiding supplied positions if possible.
+        """
+        Draw an initial candidate, avoiding supplied positions if possible.
 
         Supply excluded positions as rows. Defaults to the evaluation grid.
         After max_attempts unsuccessful draws,
@@ -784,6 +951,13 @@ class Gp:
         Selection is best-effort: exhausted retries may return an excluded point.
         Return the pool element unchanged; callers decide whether to copy it.
         This does not register pending work or alter the model or iteration count.
+        :param candidate_points: (array-like or None, default None) Nonempty pool of candidate rows; None uses gp_evaluation_points.
+        :param excluded_points: (array-like or None, default None) Positions to avoid, supplied as rows; None excludes no points.
+        :param max_attempts: (int, default 10) Maximum number of attempts to find a nonexcluded candidate; must be at least one.
+        :param resample_on_exhaustion: (bool, default False) Take an extra unrestricted draw after all attempts fail.
+                                       Otherwise return the last attempted candidate.
+
+        :return: (array-like) Selected pool element, which may be excluded if retries are exhausted.
         """
         if max_attempts < 1:
             raise ValueError('Initial sampling requires at least one attempt.')
@@ -801,13 +975,19 @@ class Gp:
         return point
 
     def gpcam_ask_points(self, n=1, bounds=None):
-        """Ask gpCAM using discrete candidates or supplied continuous bounds.
+        """
+        Ask gpCAM using discrete candidates or supplied continuous bounds.
 
         Default continuous bounds are the axis endpoints. Explicit discrete
         candidates take precedence and retain their list representation, which
         gpCAM distinguishes from an ndarray of continuous bounds. Return the
         full ask result; callers own selection, dispatch, pending observations,
         training, and iteration bookkeeping.
+        :param n: (int, default 1) Number of suggestions requested from gpCAM.
+        :param bounds: (array-like or None, default None) D x 2 continuous bounds. None uses axis endpoints.
+                       Configured discrete candidates take precedence over continuous bounds.
+
+        :return: (dict) Full gpCAM ask result, including suggested positions under "x" and acquisition information.
         """
         if self.gp_discrete_points is not None:
             input_set = self.gp_discrete_points
@@ -825,8 +1005,9 @@ class Gp:
 
     def gpcam_optimization_loop(self):
         """
-        The GP main optimization loop
-        :return: (bool) True if all iterations finished, False otherwise.
+        Run initial sampling and acquisition-driven optimization after explicit initialization.
+
+        :return: (bool) True if the observation count reaches gpcam_iterations, False otherwise.
         """
         if not self._initialized:
             raise RuntimeError('Call initialize() before gpcam_optimization_loop().')
@@ -932,9 +1113,11 @@ class Gp:
 
     def gpcam_prediction(self, max_samplesize=500):
         """
-        Creates a gp model prediction on all input points defined by the axes and steps of the optimization
-        problem defined during object initialization.
-        :param max_samplesize: maximum number of evaluation points for the variance and mutual information
+        Predict the posterior mean and variance on the configured evaluation points.
+        Store the prediction arrays and sampled mutual information on this object.
+        :param max_samplesize: (int, default 500) Maximum number of evaluation points sampled for posterior variance
+                               and mutual information. Variance is interpolated when only a subset is sampled.
+
         :return: no return value
         """
 
@@ -1002,6 +1185,12 @@ class Gp:
         self.mutual_information_gpcam = float(mutual_information)
 
     def gpcam_save_discrete_evaluation_points(self):
+        """
+        Save configured discrete candidates to evaluation_points.json in the project directory.
+        Do nothing when discrete candidates are not configured.
+
+        :return: no return value
+        """
         if self.gp_discrete_points is None:
             return
         packed = pack(self.gp_discrete_points)
@@ -1009,6 +1198,12 @@ class Gp:
             json.dump(packed, file)
 
     def gpcam_train(self, method='mcmc'):
+        """
+        Train GP hyperparameters after nudging them inside their configured bounds.
+        :param method: (string, default "mcmc") Training method passed to gpCAM, such as "global", "local", or "mcmc".
+
+        :return: no return value
+        """
         def _hyperparameters_inside_bounds(hyperparameters, bounds, rel_eps=1e-12):
             """
             Return hyperparameters safely inside finite bounds.
@@ -1054,6 +1249,11 @@ class Gp:
         )
 
     def gpcam_train_async(self):
+        """
+        Start asynchronous GP hyperparameter training with the configured bounds.
+
+        :return: (object) Asynchronous training object returned by gpCAM.
+        """
         opt_obj = self.my_ae.train_async(
             hyperparameter_bounds=self.hyper_bounds,
             max_iter=10000
@@ -1062,7 +1262,8 @@ class Gp:
         return opt_obj
 
     def gridsearch_nearest_indices(self, position, tolerance=0.1):
-        """Return the nearest grid point's index tuple, or raise ValueError.
+        """
+        Return the nearest grid point's index tuple, or raise ValueError.
 
         Each coordinate must be within ``tolerance`` times the local axis
         spacing of its nearest grid coordinate (inclusive). For nonuniform
@@ -1071,6 +1272,11 @@ class Gp:
         exact match. Tolerance is a finite nonnegative fraction; zero is exact.
         Equal-distance ties choose the lower coordinate. No Cartesian grid is
         materialized, and returned indices refer to the original axis ordering.
+        :param position: (array-like) One finite measured coordinate per grid axis.
+        :param tolerance: (float, default 0.1) Finite nonnegative fraction of local axis spacing allowed for matching.
+                          Zero requires an exact match; positions outside tolerance raise ValueError.
+
+        :return: (tuple of int) Nearest grid indices in the original axis ordering.
         """
         position = np.asarray(position, dtype=float)
         tolerance = float(tolerance)
@@ -1107,7 +1313,8 @@ class Gp:
         return tuple(indices)
 
     def gridsearch_record_observation(self, indices, value, variance, compatibility_sigma=2.):
-        """Merge one independent reading into a grid cell; return whether retained.
+        """
+        Merge one independent reading into a grid cell; return whether retained.
 
         Stored variance is the uncertainty of the weighted mean, not the spread
         of individual readings. Its inverse already includes the weight of all
@@ -1116,6 +1323,13 @@ class Gp:
         An incompatible reading replaces a singleton, but is rejected once two
         or more observations support the stored mean. Counts track only retained
         observations. Callers own lookup, pending tasks, plotting, and saving.
+        :param indices: (tuple of int) Grid cell receiving the observation.
+        :param value: (float or scalar array) Finite measurement value.
+        :param variance: (float or scalar array) Finite nonnegative measurement variance; zero denotes an exact estimate.
+        :param compatibility_sigma: (float, default 2.0) Finite nonnegative compatibility threshold in combined standard deviations.
+
+        :return: (bool) True if the observation is retained, False if incompatible with a mean supported
+                 by at least two retained observations.
         """
         value = float(np.asarray(value).item())
         variance = float(np.asarray(variance).item())
@@ -1166,16 +1380,25 @@ class Gp:
         return True
 
     def gridsearch_collect_measurement(self):
-        """Retrieve one queued result and process it with the core grid policy."""
+        """
+        Retrieve one queued result and process it with the core grid policy.
+
+        :return: no return value
+        """
         result = self.measurement_results_queue.get()
         return self.gridsearch_process_measurement(result)
 
     def gridsearch_process_measurement(self, result):
-        """Process a supplied result using core grid bookkeeping and outputs.
+        """
+        Process a supplied result using core grid bookkeeping and outputs.
 
         Updates the nearest cell, completes matching pending work, updates
         progress, saves, and plots without reading a queue. Errors propagate.
         Requires a registered trial_id; unknown/finished IDs are ignored.
+        :param result: (dict) Completed measurement with a registered "trial_id", "position", scalar "value",
+                       and scalar "variance".
+
+        :return: no return value
         """
         trial_id = result['trial_id']
         if trial_id not in self._in_flight:
@@ -1203,6 +1426,13 @@ class Gp:
         return
 
     def gridsearch_iterate_over_all_indices(self, refinement=False):
+        """
+        Traverse the grid, collecting queued results and dispatching cells needing observations.
+        :param refinement: (bool, default False) Refinement-phase flag supplied by the grid loop; currently unused.
+                           Both phases use missing values and miniter to determine which cells need measurements.
+
+        :return: (bool) True if at least one cell required measurement during this traversal, False otherwise.
+        """
         bWorkedOnIndex = False
         # the complicated iteration syntax is due the unknown dimensionality of the results space / arrays
         it = np.nditer(self.results, flags=['multi_index'])
@@ -1238,6 +1468,11 @@ class Gp:
     def gridsearch_optimization_loop(self):
         # Grid search
         # every index has at least one result before re-analyzing any data point (refinement)
+        """
+        Run grid traversals until both phases finish or execution is interrupted.
+
+        :return: (bool) True after both grid traversal phases finish, False if paused, cancelled, or aborted.
+        """
         bRefinement = False
         opt_finished = False
         while (True and not self.task_dict['paused'] and not self.task_dict['cancelled'] and
@@ -1256,17 +1491,21 @@ class Gp:
     def iterations_inprogress_delete_file(self):
         """
         Deletes any existing current iterations file in the results directory of the active project.
+
         :return: no return value
         """
         if os.path.exists(path.join(self.spath, 'results', 'current_iterations.pkl')):
             os.remove(path.join(self.spath, 'results', 'current_iterations.pkl'))
 
     def iterations_inprogress_load_from_file(self):
-        """Merge saved pending registrations without changing the saved file.
+        """
+        Merge saved pending registrations without changing the saved file.
 
         Completed GP IDs can remain in a snapshot if results were saved before
         the pending file; skip them. Invalid snapshots fail startup rather than
         being overwritten. Callers synchronize access when loading a live object.
+
+        :return: (int) Number of new pending registrations restored; zero for a missing or empty snapshot.
         """
         filename = path.join(self.spath, 'results', 'current_iterations.pkl')
         try:
@@ -1305,7 +1544,12 @@ class Gp:
         return len(self._in_flight) - len(original)
 
     def iterations_inprogress_save_to_file(self):
-        """Save requested positions, trial IDs, and labels for pending work."""
+        """
+        Atomically save requested positions, trial IDs, and labels for pending work.
+        Failed serialization or replacement leaves the previous snapshot intact.
+
+        :return: no return value
+        """
         rows = []
         names = self.exp_par['name'].to_list()
         for trial_id, trial in self._in_flight.items():
@@ -1313,13 +1557,37 @@ class Gp:
             row.update({'trial_id': trial_id, 'storage label': trial.itlabel})
             rows.append(row)
         output_df = pd.DataFrame(rows, columns=names + ['trial_id', 'storage label'])
-        with open(path.join(self.spath, 'results', 'current_iterations.pkl'), 'wb') as file:
-            pickle.dump(output_df, file)
+        temporary = None
+        try:
+            with NamedTemporaryFile(dir=path.join(self.spath, 'results'), prefix='.current_iterations-',
+                                    suffix='.tmp', delete=False) as file:
+                temporary = file.name
+                pickle.dump(output_df, file)
+            os.replace(temporary, path.join(self.spath, 'results', 'current_iterations.pkl'))
+        finally:
+            if temporary is not None and path.exists(temporary):
+                os.remove(temporary)
 
     def plot_array(self, arr_value, arr_variance=None, filename='plot', mark_maximum=False, valmin=None, valmax=None,
                    levels=20, niceticks=False, vallabel='z', support_points=None):
 
         # onecolormaps = [plt.cm.Greys, plt.cm.Purples, plt.cm.Blues, plt.cm.Greens, plt.cm.Oranges, plt.cm.Reds]
+        """
+        Save plots of grid values, with slices and pairwise maximum projections for larger grids.
+        :param arr_value: (ndarray) Values arranged on the configured grid axes.
+        :param arr_variance: (ndarray or None, default None) Variances used for one-dimensional error bars.
+        :param filename: (string, default "plot") Plot filename stem within the project plots directory.
+        :param mark_maximum: (bool, default False) Mark the maximum in two-dimensional plots and projections.
+        :param valmin: (float or None, default None) Lower plot limit; None derives it from the plotted values.
+        :param valmax: (float or None, default None) Upper plot limit; None derives it from the plotted values.
+        :param levels: (int, default 20) Requested number of plot intervals before rounding to convenient values.
+        :param niceticks: (bool, default False) Use rounded value-axis ticks in one-dimensional plots.
+        :param vallabel: (string, default "z") Value-axis label for one-dimensional plots.
+        :param support_points: (ndarray or None, default None) Optional measured coordinates followed by value and variance
+                               columns, passed to one- and two-dimensional plotting helpers.
+
+        :return: no return value
+        """
         ec = plt.colormaps['coolwarm']
 
         path1 = path.join(self.spath, 'plots')
@@ -1373,6 +1641,12 @@ class Gp:
 
 
     def plot_results(self, mark_maximum=True):
+        """
+        Save grid result plots or interpolated GP predictions and available diagnostic traces.
+        :param mark_maximum: (bool, default True) Mark maxima in supported two-dimensional plots and projections.
+
+        :return: no return value
+        """
         if self.optimizer == 'grid':
             self.plot_array(np.nan_to_num(self.results, nan=0), arr_variance=np.nan_to_num(self.variances, nan=0.0),
                             filename='prediction_gpcam', mark_maximum=mark_maximum)
@@ -1461,80 +1735,40 @@ class Gp:
                     plt.savefig(hypars_path + '.png')
                     plt.close('all')
 
-    def prepare_start_hardware(self):
-        """Prepare active hardware once before model initialization."""
-        if not self._hardware_prepared:
-            if not self.gp_hardware_initialization():
-                return False
-            self._hardware_prepared = True
-        return True
-
-    def prepare_start(self):
-        """Prepare a fresh run while preserving hardware-before-model ordering."""
-        self._resume_prepared = False
-        self.task_dict.setdefault('cancelled', False)
-        self.task_dict.setdefault('paused', False)
-        if not self.prepare_start_hardware():
-            self.task_dict['status'] = 'failure - could not initialize hardware'
-            return False
-        self.task_dict['status'] = 'running'
-        self.initialize()
-        return True
-
-    def prepare_resume(self, **configuration):
-        """Prepare this same object for resume without restarting its hardware.
-
-        Optional configuration uses the core constructor arguments, as HTTP
-        resume historically did. Base reconfiguration retains subclass state,
-        live registrations, the result queue, and prepared hardware. Model
-        initialization dispatches to the subclass after configuration completes.
+    def run(self, task_dict=None):
         """
-        self._resume_prepared = False
-        if configuration:
-            Gp.__init__(self, **configuration)
-        else:
-            self._initialized = False
-        self.task_dict.setdefault('cancelled', False)
-        self.task_dict['paused'] = False
-        self.task_dict['status'] = 'running'
-        self.initialize()
-        self._resume_prepared = True
+        Invoke the configured optimization loop once using ordered startup preparation.
+        The optimizer loop owns iteration; this method never retries or resumes it.
+        A paused object returns immediately without preparing or shutting down hardware.
+        Direct callers must serialize lifecycle calls: wait for this call to exit,
+        resume explicitly with prepare_resume(), then call run() again if desired.
+        Hardware remains prepared while paused and is shut down on other normal exits.
+        On normal exit, status is paused when retaining hardware or idle after shutdown.
+        :param task_dict: (dict or None, default None) Shared control/status dictionary containing "cancelled" and
+                          "paused". The loop updates status and progress without changing these flags.
+                          None retains the object's existing control dictionary.
 
-    def run(self, task_dict=None, from_pause=False):
+        :return: (bool) True for paused entry or after the loop exits and required shutdown succeeds.
+                 False for an unsupported optimizer or explicitly handled preparation, measurement, or shutdown
+                 failures; other errors propagate. This reports execution success, not completion of all iterations.
         """
-        Runs the PSE algorithm. Parameters are provided in the task_dict dictionary.
-        :param from_pause: whether to resume the Gp
-        :param task_dict: (dict) A dictionary containing the parameters to be passed to the PSE algorithm.
-        :return: (bool) True if the algorithm ran successfully, False otherwise.
-        """
-        self.task_dict = task_dict
-        if self.task_dict is None:
-            self.task_dict={
-                'cancelled': False
-            }
-        if 'paused' not in self.task_dict:
-            self.task_dict['paused'] = False
+        if task_dict is not None:
+            self.task_dict = task_dict
+        if self.task_dict['paused']:
+            return True
 
         if self.optimizer != 'grid' and self.optimizer != 'gpcam':
             self.task_dict['status'] = 'failure - optimization method not implemented'
-
-        if from_pause:
-            self.task_dict['status'] = 'running'
-            if not self._resume_prepared:
-                self.prepare_resume()
-            self._resume_prepared = False
-        elif not self.prepare_start():
             return False
 
-        while True:
-            if self.optimizer == 'grid':
-                opt_finished = self.gridsearch_optimization_loop()
-            elif self.optimizer == 'gpcam':
-                opt_finished = self.gpcam_optimization_loop()
+        if not self.prepare_start():
+            return False
+        self.task_dict['status'] = 'running'
 
-            # test for edge case: user must have unpaused or unstopped before loop finished, continue optimization
-            if self.task_dict['paused'] or self.task_dict['cancelled'] or opt_finished or self.measurement_aborted:
-                break
+        if self.optimizer == 'grid':
+            self.gridsearch_optimization_loop()
+        elif self.optimizer == 'gpcam':
+            self.gpcam_optimization_loop()
 
         if self.measurement_aborted:
             if self.task_dict['status'] == 'failure':
@@ -1548,10 +1782,18 @@ class Gp:
                 return False
             self._hardware_prepared = False
 
-        self.task_dict['status'] = 'idle'
+        self.task_dict['status'] = 'paused' if self.task_dict['paused'] else 'idle'
         return True
 
     def results_io(self, load=False):
+        """
+        Load or save observations for the configured optimizer in the project results directory.
+        :param load: (bool, default False) Load saved optimizer results when True; otherwise save pickle and JSON files.
+                     Grid loading restores retained means, variances, and counts. Legacy grids without aggregation
+                     metadata retain one observation per populated cell; unsupported formats raise ValueError.
+
+        :return: no return value
+        """
         if self.optimizer == 'grid':
             if load:
                 with open(path.join(self.spath, 'results', 'pse_grid_results.pkl'), 'rb') as file:
@@ -1611,9 +1853,10 @@ class Gp:
     def work_on_iteration(self, position, itlabel):
         """
         Dispatches one registered grid or gpCAM measurement in a worker thread.
-        :param position: (tuple, list) parameter values to measure next
-        :param itlabel: (any) some iteration label to identify the current iteration
-        :return: None after dispatch, or (None, None) if already canceled.
+        :param position: (array-like) Requested parameter values, one per optimized parameter.
+        :param itlabel: (any) Storage or iteration label identifying the requested measurement.
+
+        :return: (None or tuple) None after dispatch or a handled RuntimeError; (None, None) if already cancelled.
         """
         if self.task_dict['cancelled']:
             self.task_dict['status'] = 'stopping'

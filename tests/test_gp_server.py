@@ -17,15 +17,20 @@ class TestGpServerStartup(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.data = {
             'storage_path': directory.name,
-            'resume': False,
+            'restart': False,
             'exp_par': [dict(name='x', type='parameter', value=0., lower_opt=0.,
                              upper_opt=1., step_opt=.25, optimize=True)],
         }
         self.server = GpServer()
         self.client = self.server.app.test_client()
 
-    def test_start_and_resume_use_helper_and_preserve_gp_identity(self):
+    def test_start_resume_and_explicit_run_preserve_gp_identity(self):
         # Use real GP initialization and threads, without simulated hardware waits.
+        """
+        Verify resume retains the optimizer without launching execution until an explicit run request.
+
+        :return: no return value
+        """
         with patch.object(Gp, 'run', autospec=True) as run:
             response = self.client.post('/start_pse', json=self.data)
             self.assertEqual(response.status_code, 200)
@@ -33,25 +38,29 @@ class TestGpServerStartup(unittest.TestCase):
             self.server.p.join(timeout=5)
             self.assertFalse(self.server.p.is_alive())
             gp = self.server.gpo
-            run.assert_called_once_with(gp, self.server.task_dict, False)
+            run.assert_called_once_with(gp, self.server.task_dict)
 
+            gp.initialize()
+            iterations = gp.gpcam_iterations
             self.client.get('/pause_pse')
-            response = self.client.post('/resume_pse', json={
-                **self.data, 'gpcam_iterations': 7,
-            })
+            response = self.client.post('/resume_pse', json={})
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.text, 'PSE started')
+            self.assertEqual(response.text, 'PSE resumed')
+            self.assertIsNone(self.server.p)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(self.client.get('/get_status').text, 'ready')
+            self.assertEqual(self.client.post('/run_pse', json={}).text, 'PSE loop started')
             self.server.p.join(timeout=5)
             self.assertFalse(self.server.p.is_alive())
             self.assertIs(self.server.gpo, gp)
-            self.assertEqual(gp.gpcam_iterations, 7)
+            self.assertEqual(gp.gpcam_iterations, iterations)
             self.assertEqual(run.call_count, 2)
-            run.assert_called_with(gp, self.server.task_dict, True)
+            run.assert_called_with(gp, self.server.task_dict)
 
     def test_invalid_start_returns_initialization_error_without_a_thread(self):
         self.data['exp_par'][0]['optimize'] = False
         response = self.client.post('/start_pse', json=self.data)
-        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.status_code, 400)
         self.assertIn('No optimization parameters selected', response.text)
         self.assertTrue(self.server.task_dict['cancelled'])
         self.assertEqual(self.server.task_dict['progress'], '100%')
@@ -59,19 +68,25 @@ class TestGpServerStartup(unittest.TestCase):
         self.assertIsNone(self.server.gpo)
 
     def test_resume_returns_initialization_error_instead_of_success(self):
+        """
+        Verify invalid resume returns an error while retaining pause and shared control state.
+
+        :return: no return value
+        """
         self.server.gpo = Gp(**self.data)
         self.server.task_dict.update(cancelled=False, paused=True)
         self.data['exp_par'][0]['optimize'] = False
         response = self.client.post('/resume_pse', json=self.data)
-        self.assertEqual(response.status_code, 200)
-        self.assertIn('No optimization parameters selected', response.text)
-        self.assertTrue(self.server.task_dict['cancelled'])
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('Resume accepts no configuration', response.text)
+        self.assertFalse(self.server.task_dict['cancelled'])
+        self.assertTrue(self.server.task_dict['paused'])
         self.assertIsNone(self.server.p)
 
     def test_subclass_thread_start_hook_is_used(self):
         class CustomServer(GpServer):
-            def start_gp_thread(self, data, from_pause=False, gpobject=None):
-                self.received = data, from_pause, gpobject
+            def start_gp_thread(self, data, gpobject=None):
+                self.received = data, gpobject
                 return 'Custom startup'
 
         server = CustomServer()
@@ -79,7 +94,7 @@ class TestGpServerStartup(unittest.TestCase):
             'client': 'Test Ackley Function', 'custom_option': 42,
         })
         self.assertEqual(response.text, 'Custom startup')
-        self.assertEqual(server.received, ({'custom_option': 42}, False, Gp))
+        self.assertEqual(server.received, ({'custom_option': 42}, Gp))
 
     def test_resume_after_cancellation_does_not_restart(self):
         self.server.task_dict.update(cancelled=True, paused=True)
@@ -88,13 +103,18 @@ class TestGpServerStartup(unittest.TestCase):
         self.assertIsNone(self.server.p)
 
     def test_pause_while_idle_does_not_pause_the_next_start(self):
+        """
+        Verify idle pause cannot block a later fresh startup.
+
+        :return: no return value
+        """
         self.assertEqual(self.client.get('/pause_pse').text, 'PSE was not running.')
         self.assertFalse(self.server.task_dict['paused'])
         self.assertIsNone(self.server.gpo)
 
         observed = []
         with patch.object(Gp, 'run', autospec=True,
-                          side_effect=lambda gp, task, paused: observed.append(dict(task))):
+                          side_effect=lambda gp, task: observed.append(dict(task))):
             self.assertEqual(self.client.post('/start_pse', json=self.data).status_code, 200)
             self.server.p.join(timeout=5)
         self.assertEqual(len(observed), 1)

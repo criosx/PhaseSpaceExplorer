@@ -5,6 +5,10 @@ import streamlit as st
 from roadmap_datamanager.gui import streamlit_components as stc
 from pse import configuration
 
+if st.session_state.get('pse_jobs_status', 'idle') != 'idle':
+    st.info('Stop PSE before changing project or storage configuration.')
+    st.stop()
+
 cfg = st.session_state.cfg
 
 # ----------------------- User dialog --------------------------------------

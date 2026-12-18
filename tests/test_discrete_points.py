@@ -40,7 +40,7 @@ class TestDiscretePoints(unittest.TestCase):
                     'array': POINTS.copy(), 'rows': list(POINTS.copy()),
                     'file': str(filename), 'path': filename, 'default': 'default file',
                 }
-                gp = Gp(exp_par=PARAMETERS, storage_path=directory, resume=False,
+                gp = Gp(exp_par=PARAMETERS, storage_path=directory, restart=False,
                         gp_discrete_points=inputs[kind])
                 seed_measurements(gp)
                 gp.gpcam_init_ae()
@@ -68,7 +68,7 @@ class TestDiscretePoints(unittest.TestCase):
 
     def test_loading_new_points_updates_candidates_and_prediction_grid(self):
         with tempfile.TemporaryDirectory() as directory:
-            gp = Gp(exp_par=PARAMETERS, storage_path=directory, resume=False,
+            gp = Gp(exp_par=PARAMETERS, storage_path=directory, restart=False,
                     gp_discrete_points=POINTS)
             new_points = np.array([[0., 0.], [.25, .75], [1., 1.]])
             filename = Path(directory) / 'replacement.json'
@@ -77,7 +77,7 @@ class TestDiscretePoints(unittest.TestCase):
             np.testing.assert_array_equal(gp.gp_discrete_points, new_points)
             np.testing.assert_array_equal(gp.gp_evaluation_points, new_points)
             gp.gpcam_save_discrete_evaluation_points()
-            loaded = Gp(exp_par=PARAMETERS, storage_path=directory, resume=False,
+            loaded = Gp(exp_par=PARAMETERS, storage_path=directory, restart=False,
                         gp_discrete_points='default file')
             np.testing.assert_array_equal(loaded.gp_evaluation_points, new_points)
 
@@ -86,13 +86,13 @@ class TestDiscretePoints(unittest.TestCase):
                        [[0., np.nan]], [[np.inf, 1.]], [['bad', 1.]]):
             with self.subTest(points=points), tempfile.TemporaryDirectory() as directory:
                 with self.assertRaisesRegex(ValueError, 'gp_discrete_points'):
-                    Gp(exp_par=PARAMETERS, storage_path=directory, resume=False,
+                    Gp(exp_par=PARAMETERS, storage_path=directory, restart=False,
                        gp_discrete_points=points)
 
     def test_single_and_collinear_candidates_predict_without_interpolation(self):
         for points in ([[.5, .5]], [[0., 0.], [.5, .5], [1., 1.]]):
             with self.subTest(points=points), tempfile.TemporaryDirectory() as directory:
-                gp = Gp(exp_par=PARAMETERS, storage_path=directory, resume=False,
+                gp = Gp(exp_par=PARAMETERS, storage_path=directory, restart=False,
                         gp_discrete_points=points)
                 seed_measurements(gp)
                 gp.gpcam_init_ae()
@@ -110,7 +110,7 @@ class TestBrokerDiscretePoints(unittest.TestCase):
         for points in (POINTS.tolist(), POINTS.copy()):
             with self.subTest(kind=type(points)), tempfile.TemporaryDirectory() as directory:
                 service = broker.PSEPointService(
-                    exp_par=PARAMETERS, storage_path=directory, resume=False,
+                    exp_par=PARAMETERS, storage_path=directory, restart=False,
                     gp_discrete_points=points, gpcam_init_dataset_size=3,
                 )
                 seed_measurements(service)

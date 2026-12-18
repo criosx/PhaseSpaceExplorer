@@ -28,7 +28,7 @@ class TestRoadmapConstraints(unittest.TestCase):
         for constraints in cases:
             with self.subTest(constraints=constraints), tempfile.TemporaryDirectory() as directory:
                 service = broker.PSEPointService(
-                    exp_par=PARAMETERS, storage_path=directory, resume=False,
+                    exp_par=PARAMETERS, storage_path=directory, restart=False,
                     constraints=constraints,
                 )
                 with self.assertRaisesRegex(ValueError, 'No feasible candidate points'):
@@ -44,7 +44,7 @@ class TestRoadmapConstraints(unittest.TestCase):
     def test_feasible_constraints_restrict_candidate_and_evaluation_points(self):
         with tempfile.TemporaryDirectory() as directory:
             service = broker.PSEPointService(
-                exp_par=PARAMETERS, storage_path=directory, resume=False,
+                exp_par=PARAMETERS, storage_path=directory, restart=False,
                 constraints=[{'terms': {'x': 1.}, 'op': '<=', 'rhs': .5}],
             )
             service.initialize()
@@ -58,7 +58,7 @@ class TestRoadmapConstraints(unittest.TestCase):
     def test_unconstrained_service_still_initializes(self):
         with tempfile.TemporaryDirectory() as directory:
             service = broker.PSEPointService(
-                exp_par=PARAMETERS, storage_path=directory, resume=False,
+                exp_par=PARAMETERS, storage_path=directory, restart=False,
             )
             service.initialize()
             self.assertEqual(service.feasible_point_count, 5)
@@ -76,7 +76,7 @@ class TestRoadmapConstraints(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             response = server.app.test_client().post('/start_pse', json={
                 'exp_par': PARAMETERS, 'storage_path': directory,
-                'resume': False, 'constraints': INFEASIBLE,
+                'restart': False, 'constraints': INFEASIBLE,
             })
         # Preserve the existing HTTP error-message convention while ensuring
         # no invalid service is installed in either the server or broker worker.
@@ -94,7 +94,7 @@ class TestBrokerConstraintConfiguration(unittest.IsolatedAsyncioTestCase):
             with self.assertLogs(broker.logger, level='WARNING'):
                 await worker._handle_configure({
                     'parameter_space': PARAMETERS, 'campaign_id': 'infeasible',
-                    'storage_path': directory, 'resume': False,
+                    'storage_path': directory, 'restart': False,
                     'constraints': INFEASIBLE,
                 })
                 await worker._handle_request_point({'campaign_id': 'infeasible'})

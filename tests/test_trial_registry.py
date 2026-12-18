@@ -32,7 +32,7 @@ class TestTrialRegistry(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         gp = cls(exp_par=PARAMETERS, storage_path=directory.name, optimizer=optimizer,
-                 resume=False, gpcam_iterations=5, gpcam_init_dataset_size=3)
+                 restart=False, gpcam_iterations=5, gpcam_init_dataset_size=3)
         gp.task_dict.update(cancelled=False, paused=False)
         if optimizer == 'gpcam':
             gp.gpcam_init_ae()
@@ -196,24 +196,34 @@ class TestTrialRegistry(unittest.TestCase):
         directory = gp.spath
         saved = json.loads((Path(directory) / 'results' / 'gpCAMstream.json').read_text())
         self.assertEqual(saved[0]['trial_id'], trial_id)
-        loaded = Gp(exp_par=PARAMETERS, storage_path=directory, resume=True)
+        loaded = Gp(exp_par=PARAMETERS, storage_path=directory, restart=True)
         self.assertEqual(loaded.gpCAMstream['trial_id'].tolist(), [trial_id])
         with self.assertRaises(ValueError):
             loaded.register_trial([.5], trial_id=trial_id)
 
-    def test_reinitialization_retains_live_registry_and_result_queue(self):
+    def test_pause_resume_retains_live_registry_and_queued_result(self):
+        """
+        Verify a queued result survives actual pause/resume and completes its retained trial.
+
+        :return: no return value
+        """
         gp = self.make_gp()
+        gp.initialize()
         gp.results_io()
         trial_id = gp.register_trial([.5], itlabel=4)
         trial, queue = gp._in_flight[trial_id], gp.measurement_results_queue
+        registry, model, control = gp._in_flight, gp.my_ae, gp.task_dict
         result = self.result(gp, trial_id)
         queue.put(result)
+        gp.task_dict['paused'] = True
 
-        Gp.__init__(gp, exp_par=PARAMETERS, storage_path=gp.spath, resume=True)
+        gp.prepare_resume()
 
         self.assertIs(gp._in_flight[trial_id], trial)
+        self.assertIs(gp._in_flight, registry)
         self.assertIs(gp.measurement_results_queue, queue)
-        gp.gpcam_init_ae()
+        self.assertIs(gp.my_ae, model)
+        self.assertIs(gp.task_dict, control)
         gp.gpcam_collect_measurement()
         self.assertEqual(gp.gpCAMstream.iloc[0]['trial_id'], trial_id)
         self.assertEqual(gp._in_flight, {})

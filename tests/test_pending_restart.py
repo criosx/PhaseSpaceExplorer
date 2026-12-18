@@ -23,9 +23,9 @@ class RestartFixtures:
         self.addCleanup(directory.cleanup)
         return directory.name
 
-    def create(self, directory, cls=Gp, optimizer='gpcam', resume=False):
+    def create(self, directory, cls=Gp, optimizer='gpcam', restart=False):
         return cls(exp_par=PARAMETERS, storage_path=directory, optimizer=optimizer,
-                   resume=resume, gpcam_iterations=5, gpcam_init_dataset_size=2)
+                   restart=restart, gpcam_iterations=5, gpcam_init_dataset_size=2)
 
     def save_pending(self, directory, data=True, optimizer='gpcam'):
         gp = self.create(directory, optimizer=optimizer)
@@ -45,7 +45,7 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
         directory = self.directory()
         self.save_pending(directory)
 
-        restored = self.create(directory, resume=True)
+        restored = self.create(directory, restart=True)
 
         self.assertEqual(set(restored._in_flight), {'pending'})
         self.assertEqual(restored._in_flight['pending'].itlabel, 4)
@@ -62,7 +62,7 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
         self.save_pending(directory, data=False)
         self.assertFalse((Path(directory) / 'results' / 'gpCAMstream.pkl').exists())
 
-        restored = self.create(directory, broker.PSEPointService, resume=True)
+        restored = self.create(directory, broker.PSEPointService, restart=True)
         restored.initialize()
 
         self.assertEqual(set(restored._in_flight), {'pending'})
@@ -81,7 +81,7 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
         directory = self.directory()
         self.save_pending(directory, optimizer='grid')
 
-        restored = self.create(directory, broker.PSEPointService, optimizer='grid', resume=True)
+        restored = self.create(directory, broker.PSEPointService, optimizer='grid', restart=True)
         restored.initialize()
         restored.plot_results = Mock()
         restored.submit_result('pending', 4., .1)
@@ -98,7 +98,7 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
                 gp.results_io()
                 if empty:
                     gp.iterations_inprogress_save_to_file()
-                restored = self.create(directory, resume=True)
+                restored = self.create(directory, restart=True)
                 self.assertEqual(restored._in_flight, {})
                 self.assertEqual(restored.iterations_inprogress_load_from_file(), 0)
 
@@ -106,23 +106,43 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
         directory = self.directory()
         self.save_pending(directory)
 
-        fresh = self.create(directory, broker.PSEPointService, resume=False)
+        fresh = self.create(directory, broker.PSEPointService, restart=False)
         fresh.initialize()
 
         self.assertEqual(fresh._in_flight, {})
         self.assertTrue(fresh.gpCAMstream.empty)
 
     def test_same_object_resume_uses_live_registry_instead_of_stale_snapshot(self):
-        directory = self.directory()
-        gp = self.save_pending(directory)
-        gp.complete_trial('pending')
-        live_id = gp.register_trial([1.])
-        queue = gp.measurement_results_queue
+        """
+        Verify actual pause/resume retains live pending work without rereading an older snapshot.
 
-        Gp.__init__(gp, exp_par=PARAMETERS, storage_path=directory, resume=True)
+        :return: no return value
+        """
+        directory = self.directory()
+        gp = self.create(directory)
+        gp.initialize()
+        gp.register_trial([.5], trial_id='saved-pending')
+        gp.iterations_inprogress_save_to_file()
+        snapshot = Path(directory) / 'results' / 'current_iterations.pkl'
+        saved = snapshot.read_bytes()
+        gp.complete_trial('saved-pending')
+        live_id = gp.register_trial([1.])
+        registry, finished = gp._in_flight, gp._finished_trial_ids
+        queue, model, control = gp.measurement_results_queue, gp.my_ae, gp.task_dict
+        gp.task_dict['paused'] = True
+
+        with patch.object(gp, 'iterations_inprogress_load_from_file',
+                          side_effect=AssertionError('resume must use live registrations')):
+            gp.prepare_resume()
 
         self.assertEqual(set(gp._in_flight), {live_id})
+        self.assertIs(gp._in_flight, registry)
+        self.assertIs(gp._finished_trial_ids, finished)
+        self.assertIn('saved-pending', finished)
         self.assertIs(gp.measurement_results_queue, queue)
+        self.assertIs(gp.my_ae, model)
+        self.assertIs(gp.task_dict, control)
+        self.assertEqual(snapshot.read_bytes(), saved)
 
     def test_stale_pending_snapshot_skips_ids_already_in_completed_stream(self):
         directory = self.directory()
@@ -133,7 +153,7 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
         saved.to_pickle(filename)
 
         with self.assertLogs('pse.gp', level='WARNING'):
-            restored = self.create(directory, resume=True)
+            restored = self.create(directory, restart=True)
 
         self.assertEqual(set(restored._in_flight), {'pending'})
         self.assertEqual(len(restored.gpCAMstream), 1)
@@ -154,7 +174,7 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
             gp.iterations_inprogress_load_from_file()
         self.assertEqual(set(gp._in_flight), {existing})
         with self.assertRaises(ValueError):
-            self.create(directory, resume=True)
+            self.create(directory, restart=True)
         self.assertEqual(filename.read_bytes(), before)
 
 
@@ -171,7 +191,7 @@ class TestBrokerPendingRestart(RestartFixtures, unittest.IsolatedAsyncioTestCase
         with self.assertLogs(broker.logger, level='ERROR'):
             await worker._handle_configure({
                 'campaign_id': 'bad-resume', 'parameter_space': PARAMETERS,
-                'storage_path': directory, 'resume': True,
+                'storage_path': directory, 'restart': True,
             })
 
         worker._emit.assert_not_awaited()
@@ -196,7 +216,7 @@ class TestBrokerPendingRestart(RestartFixtures, unittest.IsolatedAsyncioTestCase
         worker._emit = AsyncMock(side_effect=ready)
         await worker._handle_configure({
             'campaign_id': 'resumed', 'parameter_space': PARAMETERS,
-            'storage_path': directory, 'resume': True,
+            'storage_path': directory, 'restart': True,
         })
 
         worker._emit.assert_awaited_once()

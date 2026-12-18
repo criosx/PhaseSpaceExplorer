@@ -11,32 +11,32 @@ st.write("""
 with (st.expander('Monitor')):
     streamlit_components.monitor()
 
-st.write("""
+kwargs = None
+if (st.session_state['pse_jobs_status'] == 'idle'
+        and st.session_state.get('data_folders_ready', False)
+        and st.session_state.get('cfg') is not None):
+    st.write("""
 # Setup
 """)
-with st.expander('Setup'):
-    st.write("""
+    with st.expander('Setup'):
+        st.write("""
     ## PSE Directory
     """)
-    streamlit_components.pse_directory()
-    st.write("""
+        streamlit_components.pse_directory()
+        st.write("""
     ## Parameters
     ### Model Fit
     """)
-    streamlit_components.parameter_input()
-
-if 'opt_pars' in st.session_state:
-    if not any(st.session_state['opt_pars']['optimize']):
-        st.warning("Please, select at least on parameter to optimize before starting PSE.")
-        st.stop()
-    else:
+        streamlit_components.parameter_input()
+    if 'opt_pars' in st.session_state:
         kwargs = {'exp_par': st.session_state['opt_pars']}
-else:
-    kwargs = {}
 
 st.write("""
 # Run Control
 """)
 streamlit_components.run_control(configuration=configuration, kwargs=kwargs)
 
-streamlit_components.end_of_script_business()
+if (st.session_state['pse_jobs_status'] == 'idle'
+        and st.session_state.get('data_folders_ready', False)
+        and st.session_state.get('cfg') is not None):
+    streamlit_components.end_of_script_business()

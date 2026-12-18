@@ -26,7 +26,7 @@ class TestInitialization(unittest.TestCase):
 
     def create(self, cls=Gp, directory=None, **kwargs):
         gp = cls(exp_par=PARAMETERS, storage_path=directory or self.directory(),
-                 resume=kwargs.pop('resume', False), **kwargs)
+                 restart=kwargs.pop('restart', False), **kwargs)
         quiet = patch('builtins.print')
         quiet.start()
         self.addCleanup(quiet.stop)
@@ -43,7 +43,7 @@ class TestInitialization(unittest.TestCase):
         snapshot = Path(directory) / 'results' / 'current_iterations.pkl'
         before = snapshot.read_bytes()
 
-        gp = self.create(directory=directory, resume=True)
+        gp = self.create(directory=directory, restart=True)
 
         self.assertIsNone(gp.my_ae)
         self.assertFalse(gp._initialized)
@@ -58,6 +58,58 @@ class TestInitialization(unittest.TestCase):
         np.testing.assert_array_equal(gp.my_ae.x_data, [[0.], [.5]])
         self.assertEqual(gp.gp_iteration, 2)
         self.assertEqual(snapshot.read_bytes(), before)
+
+    def test_file_restart_owns_fresh_control_queue_registry_and_readiness(self):
+        """
+        Verify a new file-based restart restores saved work without sharing the live object's runtime state.
+
+        :return: no return value
+        """
+        for optimizer in ('gpcam', 'grid'):
+            with self.subTest(optimizer=optimizer):
+                directory = self.directory()
+                original = self.create(directory=directory, optimizer=optimizer)
+                original.prepare_start()
+                if optimizer == 'gpcam':
+                    original.gpcam_replace_dataset([SEED])
+                else:
+                    original.gridsearch_record_observation((0,), 3., .1)
+                original.results_io()
+                original.register_trial([.5], trial_id='pending', itlabel=4)
+                original.iterations_inprogress_save_to_file()
+                original.task_dict.update(paused=True, progress='50%')
+                queued_result = {'marker': 'only in the original queue'}
+                original.measurement_results_queue.put(queued_result)
+                model = original.my_ae
+
+                restarted = self.create(directory=directory, optimizer=optimizer, restart=True)
+
+                self.assertEqual(restarted.task_dict, {'cancelled': False, 'paused': False})
+                self.assertIsNot(restarted.task_dict, original.task_dict)
+                self.assertFalse(restarted._initialized)
+                self.assertFalse(restarted._hardware_prepared)
+                self.assertIsNone(restarted.my_ae)
+                self.assertIsNot(restarted.measurement_results_queue, original.measurement_results_queue)
+                self.assertTrue(restarted.measurement_results_queue.empty())
+                self.assertIsNot(restarted._finished_trial_ids, original._finished_trial_ids)
+                self.assertIsNot(restarted._in_flight, original._in_flight)
+                self.assertEqual(set(restarted._in_flight), {'pending'})
+                self.assertIsNot(restarted._in_flight['pending'], original._in_flight['pending'])
+                self.assertEqual(restarted._in_flight['pending'].itlabel, 4)
+                np.testing.assert_array_equal(restarted._in_flight['pending'].position, [.5])
+
+                restarted.initialize()
+
+                self.assertIs(original.my_ae, model)
+                self.assertTrue(original.task_dict['paused'])
+                self.assertTrue(original._hardware_prepared)
+                self.assertFalse(restarted._hardware_prepared)
+                self.assertIs(original.measurement_results_queue.get_nowait(), queued_result)
+                if optimizer == 'gpcam':
+                    self.assertIsNot(restarted.my_ae, model)
+                    np.testing.assert_array_equal(restarted.my_ae.x_data, [[0.], [.5]])
+                else:
+                    np.testing.assert_array_equal(restarted.results, original.results)
 
     def test_empty_model_with_pending_work_initializes_without_phantoms(self):
         gp = self.create()
@@ -133,18 +185,151 @@ class TestInitialization(unittest.TestCase):
         prepare.assert_not_called()
         self.assertIs(gp.my_ae, model)
 
-    def test_direct_resume_rebuilds_model_and_pending_state_without_hardware_start(self):
+    def test_run_does_not_retry_an_incomplete_loop_return(self):
+        """
+        Verify each invocation dispatches once even if the optimizer returns False without a control flag.
+
+        :return: no return value
+        """
+        for optimizer in ('gpcam', 'grid'):
+            with self.subTest(optimizer=optimizer):
+                gp = self.create(optimizer=optimizer)
+                selected = ('gpcam' if optimizer == 'gpcam' else 'gridsearch') + '_optimization_loop'
+                other = ('gridsearch' if optimizer == 'gpcam' else 'gpcam') + '_optimization_loop'
+                with patch.object(gp, selected, side_effect=[False, AssertionError('must not retry')]) as loop, \
+                        patch.object(gp, other) as other_loop, \
+                        patch.object(gp, 'gp_hardware_shutdown', return_value=True) as shutdown:
+                    self.assertTrue(gp.run())
+                loop.assert_called_once_with()
+                other_loop.assert_not_called()
+                shutdown.assert_called_once_with()
+                self.assertFalse(gp._hardware_prepared)
+                self.assertFalse(gp.task_dict['paused'])
+                self.assertFalse(gp.task_dict['cancelled'])
+                self.assertEqual(gp.task_dict['status'], 'idle')
+
+    def test_paused_run_returns_before_explicit_resume_and_next_dispatch(self):
+        """
+        Verify serialized pause/resume requires a second run call and retains the prepared model and hardware.
+
+        :return: no return value
+        """
+        for optimizer in ('gpcam', 'grid'):
+            with self.subTest(optimizer=optimizer):
+                gp = self.create(optimizer=optimizer)
+                selected = ('gpcam' if optimizer == 'gpcam' else 'gridsearch') + '_optimization_loop'
+                dispatches = []
+
+                def loop():
+                    """
+                    Pause the first dispatch and finish only on the next explicit invocation.
+
+                    :return: (bool) False when pausing, True on the second dispatch.
+                    """
+                    self.assertEqual(gp.task_dict['status'], 'running')
+                    dispatches.append(gp.my_ae)
+                    if len(dispatches) == 1:
+                        gp.task_dict['paused'] = True
+                        return False
+                    return True
+
+                with patch.object(gp, selected, side_effect=loop) as operation, \
+                        patch.object(gp, 'gp_hardware_initialization', return_value=True) as hardware, \
+                        patch.object(gp, 'gpcam_init_ae', wraps=gp.gpcam_init_ae) as build, \
+                        patch.object(gp, 'gp_hardware_shutdown', return_value=True) as shutdown:
+                    self.assertTrue(gp.run())
+                    model = gp.my_ae
+                    operation.assert_called_once_with()
+                    shutdown.assert_not_called()
+                    self.assertTrue(gp._hardware_prepared)
+                    self.assertEqual(gp.task_dict['status'], 'paused')
+
+                    gp.prepare_resume()
+
+                    operation.assert_called_once_with()
+                    self.assertEqual(gp.task_dict['status'], 'ready')
+                    self.assertIs(gp.my_ae, model)
+                    self.assertTrue(gp.run())
+                    self.assertEqual(operation.call_count, 2)
+                    hardware.assert_called_once_with()
+                    shutdown.assert_called_once_with()
+                    if optimizer == 'gpcam':
+                        build.assert_called_once_with()
+                    else:
+                        build.assert_not_called()
+                self.assertIs(dispatches[0], dispatches[1])
+                self.assertFalse(gp._hardware_prepared)
+                self.assertEqual(gp.task_dict['status'], 'idle')
+
+    def test_cancelled_loop_exit_shuts_down_without_restarting(self):
+        """
+        Verify cancellation during a dispatch preserves control flags and normal shutdown behavior.
+
+        :return: no return value
+        """
+        for optimizer in ('gpcam', 'grid'):
+            with self.subTest(optimizer=optimizer):
+                gp = self.create(optimizer=optimizer)
+                selected = ('gpcam' if optimizer == 'gpcam' else 'gridsearch') + '_optimization_loop'
+
+                def cancel():
+                    """
+                    Simulate cancellation being observed by the selected optimizer.
+
+                    :return: (bool) False because the requested iterations were interrupted.
+                    """
+                    gp.task_dict['cancelled'] = True
+                    return False
+
+                with patch.object(gp, selected, side_effect=cancel) as loop, \
+                        patch.object(gp, 'gp_hardware_shutdown', return_value=True) as shutdown:
+                    self.assertTrue(gp.run())
+                loop.assert_called_once_with()
+                shutdown.assert_called_once_with()
+                self.assertTrue(gp.task_dict['cancelled'])
+                self.assertFalse(gp.task_dict['paused'])
+                self.assertFalse(gp._hardware_prepared)
+                self.assertEqual(gp.task_dict['status'], 'idle')
+
+    def test_unsupported_optimizer_fails_before_startup_or_dispatch(self):
+        """
+        Verify invalid optimizer selection cannot fall through to successful shutdown after removing retry dispatch.
+
+        :return: no return value
+        """
+        gp = self.create(optimizer='unsupported')
+        with patch.object(gp, 'prepare_start') as prepare, \
+                patch.object(gp, 'gpcam_optimization_loop') as gp_loop, \
+                patch.object(gp, 'gridsearch_optimization_loop') as grid_loop, \
+                patch.object(gp, 'gp_hardware_shutdown') as shutdown:
+            self.assertFalse(gp.run())
+        for operation in (prepare, gp_loop, grid_loop, shutdown):
+            operation.assert_not_called()
+        self.assertFalse(gp._hardware_prepared)
+        self.assertEqual(gp.task_dict['status'], 'failure - optimization method not implemented')
+
+    def test_explicit_resume_retains_model_and_pending_state_without_hardware_restart(self):
+        """
+        Verify explicit preparation restores model data and execution retains prepared hardware.
+
+        :return: no return value
+        """
         gp = self.create()
         gp.initialize()
         gp.gpcam_replace_dataset([SEED])
         gp.register_trial([.5], trial_id='pending')
+        gp.gpcam_add_pending_observations([[.5]])
+        gp.gp_iteration = 2
         model, queue = gp.my_ae, gp.measurement_results_queue
+        gp._hardware_prepared = True
+        gp.task_dict['paused'] = True
+        gp.prepare_resume()
         with patch.object(gp, 'gp_hardware_initialization') as hardware, \
                 patch.object(gp, 'gpcam_optimization_loop', return_value=True), \
                 patch.object(gp, 'gp_hardware_shutdown', return_value=True):
-            self.assertTrue(gp.run(from_pause=True))
+            self.assertTrue(gp.run())
         hardware.assert_not_called()
-        self.assertIsNot(gp.my_ae, model)
+        self.assertIs(gp.my_ae, model)
         self.assertIs(gp.measurement_results_queue, queue)
         np.testing.assert_array_equal(gp.my_ae.x_data, [[0.], [.5]])
         self.assertEqual(gp.gp_iteration, 2)
@@ -213,17 +398,24 @@ class TestInitialization(unittest.TestCase):
         self.assertFalse(gp._initialized)
         self.assertIsNone(gp.my_ae)
 
-    def test_http_start_and_resume_initialize_before_worker_enters_loop(self):
+    def test_http_resume_retains_model_until_separate_run_request(self):
+        """
+        Verify resume creates no worker and a later run reuses the prepared model and hardware.
+
+        :return: no return value
+        """
         directory = self.directory()
         server = GpServer()
         client = server.app.test_client()
-        data = {'exp_par': PARAMETERS, 'storage_path': directory, 'resume': False}
+        data = {'exp_par': PARAMETERS, 'storage_path': directory, 'restart': False}
         models = []
 
         def loop(gp):
             self.assertTrue(gp._initialized)
             self.assertIsNotNone(gp.my_ae)
             models.append(gp.my_ae)
+            if len(models) == 1:
+                gp.task_dict['paused'] = True
             return True
 
         with patch.object(Gp, 'gp_hardware_initialization', return_value=True) as hardware, \
@@ -234,13 +426,16 @@ class TestInitialization(unittest.TestCase):
             self.assertFalse(server.p.is_alive())
             gp = server.gpo
             self.assertEqual(client.get('/pause_pse').text, 'PSE paused')
-            self.assertEqual(client.post('/resume_pse', json=data).text, 'PSE started')
+            self.assertEqual(client.post('/resume_pse', json={}).text, 'PSE resumed')
+            self.assertIsNone(server.p)
+            self.assertEqual(len(models), 1)
+            self.assertEqual(client.post('/run_pse', json={}).text, 'PSE loop started')
             server.p.join(timeout=5)
             self.assertFalse(server.p.is_alive())
 
         self.assertIs(server.gpo, gp)
         self.assertEqual(len(models), 2)
-        self.assertIsNot(models[0], models[1])
+        self.assertIs(models[0], models[1])
         hardware.assert_called_once_with()
 
 

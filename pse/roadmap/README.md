@@ -6,7 +6,7 @@ There are two distinct execution models:
 | Integration | Class | Experiment control |
 |---|---|---|
 | Broker / Protocol Studio | `pse.roadmap.broker_worker.PSEPointService` | Protocol Studio requests points, executes experiments, and submits scalar results |
-| Legacy liquid-handler / QCMD | `pse.roadmap.roadmap.ROADMAP_Gp` | The GP measurement loop dispatches hardware work through `lh_manager.ManagerClient` |
+| Archived liquid-handler / QCMD | `archive/roadmap.py` | Legacy hardware integration retained outside the installed packages |
 
 The core `pse.gp_server.GpServer` does not automatically select either integration.
 
@@ -60,7 +60,8 @@ For example, a configure payload is:
   "gpcam_init_dataset_size": 3,
   "gpcam_iterations": 6,
   "acq_func": "variance_target",
-  "resume": false
+  "restart": false,
+  "keep_in_flight": true
 }
 ```
 
@@ -111,22 +112,36 @@ does not pause physical experiments controlled by Protocol Studio.
 
 `POST /resume_pse` with `{}` clears the pause flag on the same service; it does
 not reconstruct the GP, restart a measurement loop, or reinitialize hardware.
+Nonempty resume payloads are rejected; stop and start again to change configuration.
 Both status endpoints report `paused` until resumed. A second HTTP start is
 rejected while the service is running or paused.
 
+The core server now also separates Resume from local loop execution through
+`POST /run_pse`. Passive broker services reject that route with HTTP 409: their
+suggestions and results remain driven by broker commands. Unpause continues to
+enable external point requests without starting `Gp.run()`. The core GUI's
+automatic Resume-then-Run behavior is specific to its active core server.
+
 Measurements and in-flight trials use the core saved-data paths documented in
-the [main README](../../README.md#saved-data). With `resume: true`, startup loads
+the [main README](../../README.md#saved-data). With `restart: true, keep_in_flight: true`, startup loads
 `current_iterations.pkl` before rewriting it and restores the pending registry
 and GP placeholders before publishing `pse.ready`. Pending trials can be recovered
 even when no completed measurements have been saved yet. Protocol Studio can
 still replay `notify_in_flight`: matching IDs and positions remain idempotent,
 without duplicate placeholders. Results for recovered IDs can be accepted before
 replay arrives. Missing snapshots are valid; malformed snapshots fail startup
-without being overwritten. Explicit `resume: false` ignores saved registrations.
+without being overwritten. `restart: true, keep_in_flight: false` loads completed observations and drops pending
+registrations and model placeholders. The pending snapshot is replaced only after
+successful initialization, before readiness. `restart: false` starts without loading
+previous observations or pending registrations. These flags must be booleans;
+the former configure field `resume` is rejected. Resume is reserved for unpausing.
 
 The service uses placeholder GP observations for outstanding suggestions once
 real training data exists, and replaces them as measurements arrive. Restoring
-PSE state does not restart physical experiments controlled by Protocol Studio.
+PSE state does not restart or cancel physical experiments controlled by Protocol
+Studio. Results for dropped, unregistered IDs are ignored. If Protocol Studio
+explicitly replays `notify_in_flight` for a dropped trial, that command registers
+it again; omit replay for trials intentionally abandoned.
 
 ROADMAP's `initialize()` prepares and validates its candidate space, then uses
 the core model-building helper and restores pending placeholders sequentially,
@@ -145,22 +160,14 @@ in `asyncio.to_thread`, with construction and model errors handled before servic
 registration or readiness publication. `campaign_id` can be supplied to the
 constructor/factory so it is present during initialization.
 
-## Legacy liquid-handler integration
+## Archived liquid-handler integration
 
-The current import is:
-
-```python
-from pse.roadmap.roadmap import ROADMAP_Gp
-```
-
-This integration requires the separate `lh_manager` package and its configured
-hardware services. It uses `Gp.run()` and the inherited measurement loop, unlike
-the passive broker service. QCMD reduction, channel selection, and periodic
-control measurements belong to this legacy integration.
-
-Its acquisition functions use gpCAM's `"m(x)"` posterior-mean key, as do the core
-and broker implementations. Raw results and channel controls are stored in
-`storage_path/results/results.json`.
+The legacy module and its dedicated acquisition tests were moved to
+[`archive/`](../../archive/README.md) on 2026-12-18. The former import
+`pse.roadmap.roadmap` is no longer available. This code requires `lh_manager`
+and configured hardware services and is retained for reference without ongoing
+adaptation to core lifecycle changes. QCMD reduction, channel selection, and
+periodic control measurements belong to that archived integration.
 
 [README_MSG.md](../../README_MSG.md) preserves historical migration proposals;
 it is not a description of the current broker protocol.

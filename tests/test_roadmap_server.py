@@ -35,7 +35,7 @@ class TestRoadmapServer(unittest.TestCase):
         self.assertIsInstance(server, GpServer)
         routes = [rule.rule for rule in server.app.url_map.iter_rules()]
         for route in (
-            '/', '/get_status', '/resume_pse', '/pause_pse',
+            '/', '/get_status', '/resume_pse', '/pause_pse', '/run_pse',
             '/start_pse', '/stop_pse', '/get_info',
         ):
             with self.subTest(route=route):
@@ -114,10 +114,25 @@ class TestRoadmapServer(unittest.TestCase):
         self.service_factory.assert_not_called()
         self.worker.set_service.assert_not_called()
 
+    def test_passive_service_rejects_local_run_without_creating_worker(self):
+        """
+        Verify the inherited execution route cannot start a loop on a passive broker service.
+
+        :return: no return value
+        """
+        server, service, client = self.make_running_server()
+        with patch('pse.gp_server.Thread') as thread:
+            response = client.post('/run_pse', json={})
+        self.assertEqual(response.status_code, 409)
+        self.assertIs(server.gpo, service)
+        self.assertIsNone(server.p)
+        self.assertFalse(service._paused)
+        thread.assert_not_called()
+
     def test_invalid_resume_payload_does_not_unpause(self):
         server, service, client = self.make_running_server()
         client.get('/pause_pse')
-        for payload in (None, [], 'invalid'):
+        for payload in (None, [], 'invalid', {'gpcam_iterations': 7}, {'restart': True}):
             with self.subTest(payload=payload):
                 response = client.post('/resume_pse', data=json.dumps(payload),
                                        content_type='application/json')
@@ -162,7 +177,7 @@ class TestRoadmapBrokerPause(unittest.IsolatedAsyncioTestCase):
         self.service = broker.PSEPointService(
             exp_par=[dict(name='x', type='parameter', value=0., lower_opt=0.,
                           upper_opt=1., step_opt=.25, optimize=True)],
-            storage_path=directory.name, resume=False,
+            storage_path=directory.name, restart=False,
         )
         self.service.initialize()
         self.worker.set_service(self.service)

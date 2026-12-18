@@ -22,7 +22,7 @@ class FactoryFixtures:
     def kwargs(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        return dict(exp_par=PARAMETERS, storage_path=directory.name, resume=False)
+        return dict(exp_par=PARAMETERS, storage_path=directory.name, restart=False)
 
 
 class TestFactoryResume(FactoryFixtures, unittest.TestCase):
@@ -117,6 +117,11 @@ class TestFactoryResume(FactoryFixtures, unittest.TestCase):
                     Gp.create_initialized(**self.kwargs())
 
     def test_prepared_resume_retains_object_registry_queue_hardware_and_subclass_state(self):
+        """
+        Verify explicit resume retains live state and ordinary execution reuses preparation.
+
+        :return: no return value
+        """
         class CustomGp(Gp):
             pass
 
@@ -131,7 +136,9 @@ class TestFactoryResume(FactoryFixtures, unittest.TestCase):
             pending, queue, old_model = gp._in_flight[trial_id], gp.measurement_results_queue, gp.my_ae
             queue.put({'marker': 'retained'})
 
-            self.assertIsNone(gp.prepare_resume(**{**configuration, 'resume': True, 'gpcam_iterations': 7}))
+            gp.gpcam_add_pending_observations([[.5]])
+            gp.task_dict['paused'] = True
+            self.assertIsNone(gp.prepare_resume())
             model = gp.my_ae
             self.assertIsInstance(gp, CustomGp)
             self.assertIs(gp.custom, custom)
@@ -139,45 +146,63 @@ class TestFactoryResume(FactoryFixtures, unittest.TestCase):
             self.assertIs(gp.measurement_results_queue, queue)
             self.assertEqual(queue.get_nowait(), {'marker': 'retained'})
             self.assertTrue(gp._hardware_prepared)
-            self.assertTrue(gp._resume_prepared)
-            self.assertIsNot(model, old_model)
-            self.assertEqual(gp.gpcam_iterations, 7)
+            self.assertFalse(gp.task_dict['paused'])
+            self.assertIs(model, old_model)
+            self.assertEqual(gp.gpcam_iterations, 50)
             np.testing.assert_array_equal(model.x_data, [[0.], [.5]])
 
-            with patch.object(gp, 'initialize', side_effect=AssertionError('resume already prepared')), \
+            with patch.object(gp, 'gpcam_init_ae', side_effect=AssertionError('resume already prepared')), \
                     patch.object(gp, 'gpcam_optimization_loop', return_value=True), \
                     patch.object(gp, 'gp_hardware_shutdown', return_value=True):
-                self.assertTrue(gp.run(from_pause=True))
+                self.assertTrue(gp.run())
             self.assertIs(gp.my_ae, model)
-            self.assertFalse(gp._resume_prepared)
+            self.assertFalse(gp.task_dict['paused'])
         hardware.assert_called_once_with()
 
-    def test_passive_explicit_reconfiguration_preserves_data_availability_and_resolves_acquisition(self):
-        configuration = self.kwargs()
+    def test_passive_resume_preserves_acquisition_model_and_pending_placeholders(self):
+        """
+        Verify passive resume retains acquisition settings, data, and pending model state.
+
+        :return: no return value
+        """
+        configuration = {**self.kwargs(), 'acq_func': 'variance_target'}
         service = broker.PSEPointService.create_initialized(**configuration)
         service.gpcam_replace_dataset([SEED])
-        service.results_io()
         pending = service.register_trial([.5])
-        with patch.object(Gp, 'gp_hardware_initialization', side_effect=AssertionError('must not restart hardware')):
-            service.prepare_resume(**{**configuration, 'resume': True, 'acq_func': 'variance_target'})
+        service.gpcam_add_pending_observations([[.5]])
+        model = service.my_ae
+        service.task_dict['paused'] = True
+        with patch.object(service, 'initialize', side_effect=AssertionError('must retain model')):
+            service.prepare_resume()
+        self.assertIs(service.my_ae, model)
         self.assertEqual(service._acq_func_name, 'variance_target')
         self.assertIs(service.acq_func, broker.ACQUISITION_FUNCTIONS['variance_target'])
         self.assertIn(pending, service._in_flight)
         np.testing.assert_array_equal(service.my_ae.x_data, [[0.], [.5]])
 
-    def test_failed_resume_keeps_registrations_and_does_not_mark_prepared(self):
+    def test_rejected_configuration_keeps_registrations_and_remains_paused(self):
+        """
+        Verify configuration cannot be supplied to paused-object resume.
+
+        :return: no return value
+        """
         gp = Gp(**self.kwargs())
         gp.initialize()
         trial_id = gp.register_trial([.5])
         queue = gp.measurement_results_queue
-        with patch.object(gp, 'initialize', side_effect=ValueError('resume failed')):
-            with self.assertRaisesRegex(ValueError, 'resume failed'):
-                gp.prepare_resume()
+        gp.task_dict['paused'] = True
+        with self.assertRaises(TypeError):
+            gp.prepare_resume(gpcam_iterations=7)
         self.assertIn(trial_id, gp._in_flight)
         self.assertIs(gp.measurement_results_queue, queue)
-        self.assertFalse(gp._resume_prepared)
+        self.assertTrue(gp.task_dict['paused'])
 
-    def test_core_server_uses_resume_preparation_and_does_not_initialize_twice(self):
+    def test_core_server_resume_only_unpauses_and_keeps_model(self):
+        """
+        Verify server resume unpauses without launching execution or rebuilding the model.
+
+        :return: no return value
+        """
         configuration = self.kwargs()
         server = GpServer()
         gp = Gp(**configuration)
@@ -187,12 +212,12 @@ class TestFactoryResume(FactoryFixtures, unittest.TestCase):
         prepare_resume = gp.prepare_resume
         with patch.object(gp, 'prepare_resume', wraps=prepare_resume) as prepare, \
                 patch.object(gp, 'run', autospec=True) as run:
-            response = server.app.test_client().post('/resume_pse', json=configuration)
-            server.p.join(timeout=5)
-        self.assertEqual(response.text, 'PSE started')
-        prepare.assert_called_once_with(**configuration)
-        run.assert_called_once_with(server.task_dict, True)
-        self.assertTrue(gp._resume_prepared)
+            response = server.app.test_client().post('/resume_pse', json={})
+            self.assertIsNone(server.p)
+        self.assertEqual(response.text, 'PSE resumed')
+        prepare.assert_called_once_with()
+        run.assert_not_called()
+        self.assertFalse(gp.task_dict['paused'])
 
     def test_stopping_paused_server_clears_prepared_hardware_state(self):
         with patch.object(Gp, 'gp_hardware_initialization', return_value=True):
@@ -226,7 +251,7 @@ class TestBrokerFactory(FactoryFixtures, unittest.IsolatedAsyncioTestCase):
         with patch.object(broker, 'PSEPointService', ProbeService):
             await worker._handle_configure({
                 'campaign_id': 'threaded', 'parameter_space': PARAMETERS,
-                'storage_path': configuration['storage_path'], 'resume': False,
+                'storage_path': configuration['storage_path'], 'restart': False,
             })
         self.assertEqual([name for name, _ in threads], ['construct', 'initialize'])
         self.assertEqual(threads[0][1], threads[1][1])
@@ -242,7 +267,7 @@ class TestBrokerFactory(FactoryFixtures, unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(broker.logger, level='ERROR'):
             await worker._handle_configure({
                 'campaign_id': 'invalid', 'parameter_space': [{**PARAMETERS[0], 'optimize': False}],
-                'storage_path': configuration['storage_path'], 'resume': False,
+                'storage_path': configuration['storage_path'], 'restart': False,
             })
         self.assertIsNone(worker._service)
         worker._emit.assert_not_awaited()

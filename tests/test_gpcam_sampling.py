@@ -20,7 +20,7 @@ class TestGpCAMSampling(unittest.TestCase):
         gp = cls(
             exp_par=[dict(name='x', type='parameter', value=0., lower_opt=0.,
                           upper_opt=1., step_opt=.5, optimize=True)],
-            storage_path=directory.name, resume=False, gpcam_init_dataset_size=3,
+            storage_path=directory.name, restart=False, gpcam_init_dataset_size=3,
             **kwargs,
         )
         gp.task_dict.update(cancelled=False, paused=False)
