@@ -59,18 +59,22 @@ class TestGpCAMSampling(unittest.TestCase):
         gp.my_ae.ask.assert_not_called()
         gp.my_ae.tell.assert_not_called()
 
-    def test_sampler_preserves_retry_limits_and_exhaustion_draws(self):
+    def test_sampler_accepts_twentieth_attempt_without_fallback(self):
         gp = self.make_gp()
         pool = np.array([[0.], [1.]])
-        with patch('numpy.random.randint', side_effect=[0] * 9 + [1]) as draw:
-            point = gp.gpcam_sample_initial_point(pool, pool)
-        self.assertEqual(draw.call_count, 10)
+        with patch('numpy.random.randint', side_effect=[0] * 19 + [1]) as draw:
+            point = gp.gpcam_sample_initial_point(pool, [[0.]])
+        self.assertEqual(draw.call_count, 20)
         np.testing.assert_array_equal(point, [1.])
+
+    def test_sampler_returns_extra_unrestricted_draw_after_twenty_failures(self):
+        gp = self.make_gp()
+        pool = np.array([[0.], [1.]])
         with patch('numpy.random.randint', side_effect=[0] * 20 + [1]) as draw:
-            point = gp.gpcam_sample_initial_point(pool, pool, max_attempts=20,
-                                                 resample_on_exhaustion=True)
+            point = gp.gpcam_sample_initial_point(pool, pool)
         self.assertEqual(draw.call_count, 21)
         np.testing.assert_array_equal(point, [1.])
+        self.assertTrue(np.shares_memory(point, pool))
 
     def test_sampler_accepts_first_draw_when_no_points_are_excluded(self):
         gp = self.make_gp()

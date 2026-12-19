@@ -41,6 +41,51 @@ class RestartFixtures:
 
 
 class TestPendingRestart(RestartFixtures, unittest.TestCase):
+    def test_core_initial_restart_retains_trials_without_predictions_or_phantoms(self):
+        """
+        Keep pending-only and below-quota restarts in the initial sampling phase.
+
+        :return: no return value
+        """
+        for data, quota in ((False, 2), (True, 2), (False, 0)):
+            with self.subTest(data=data, quota=quota):
+                directory = self.directory()
+                self.save_pending(directory, data=data)
+                snapshot = Path(directory) / 'results' / 'current_iterations.pkl'
+                before = snapshot.read_bytes()
+                restored = Gp(exp_par=PARAMETERS, storage_path=directory,
+                              restart=True, gpcam_init_dataset_size=quota)
+                with patch('pse.gp.GPOptimizer.posterior_mean') as mean, \
+                        patch('pse.gp.GPOptimizer.posterior_covariance') as covariance, \
+                        patch.object(restored, 'gpcam_add_pending_observations') as pending, \
+                        patch.object(restored, 'gpcam_prediction') as predict, \
+                        patch.object(restored, 'gpcam_train') as train:
+                    restored.initialize()
+                    model = restored.my_ae
+                    restored.initialize()
+                    if quota:
+                        with patch.object(model, 'ask') as ask, \
+                                patch('numpy.random.randint', return_value=2):
+                            np.testing.assert_array_equal(restored.ask_points()['x'], [[1.]])
+                        ask.assert_not_called()
+                    mean.assert_not_called()
+                    covariance.assert_not_called()
+                    pending.assert_not_called()
+                    predict.assert_not_called()
+                    train.assert_not_called()
+                self.assertIs(restored.my_ae, model)
+                self.assertTrue(restored._initialized)
+                self.assertFalse(restored._acquisition_ready)
+                self.assertEqual(restored.gp_iteration, int(data) + 1)
+                self.assertEqual(list(restored._in_flight), ['pending'])
+                self.assertEqual(restored._in_flight['pending'].itlabel, 4)
+                self.assertEqual(len(restored.gpCAMstream), int(data))
+                self.assertEqual(snapshot.read_bytes(), before)
+                if data:
+                    np.testing.assert_array_equal(model.x_data, [[0.]])
+                else:
+                    self.assertIsNone(model.x_data)
+
     def test_core_restores_ids_labels_and_model_state_without_double_counting(self):
         directory = self.directory()
         self.save_pending(directory)
@@ -53,7 +98,7 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
         for _ in range(2):
             restored.initialize()
             self.assertEqual(restored.gp_iteration, 2)
-            np.testing.assert_array_equal(restored.my_ae.x_data, [[0.], [.5]])
+            np.testing.assert_array_equal(restored.my_ae.x_data, [[0.]])
         # Model placeholders never become completed observations on disk.
         self.assertEqual(restored.gpCAMstream['trial_id'].tolist(), ['completed'])
 
@@ -75,7 +120,7 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
         restored.submit_result('pending', 4., .1)
         self.assertEqual(set(restored._in_flight), {new_id})
         self.assertEqual(restored.gpCAMstream['trial_id'].tolist(), ['pending'])
-        np.testing.assert_array_equal(restored.my_ae.x_data, [[.5], [0.]])
+        np.testing.assert_array_equal(restored.my_ae.x_data, [[.5]])
 
     def test_grid_restore_accepts_result_before_protocol_studio_replay(self):
         directory = self.directory()
@@ -216,7 +261,7 @@ class TestBrokerPendingRestart(RestartFixtures, unittest.IsolatedAsyncioTestCase
         worker._emit = AsyncMock(side_effect=ready)
         await worker._handle_configure({
             'campaign_id': 'resumed', 'parameter_space': PARAMETERS,
-            'storage_path': directory, 'restart': True,
+            'storage_path': directory, 'restart': True, 'gpcam_init_dataset_size': 1,
         })
 
         worker._emit.assert_awaited_once()

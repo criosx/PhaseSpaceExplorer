@@ -632,19 +632,25 @@ class PSEPointService(Gp):
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _gp_has_data(self) -> bool:
-        """True once the GP has been tell()-initialised with at least one real measurement."""
-        return len(self.gpCAMstream) >= 1
-
     def _phantom_tell(self, point: np.ndarray) -> None:
-        """Tell the optimizer about an in-flight point using its posterior mean
+        """
+        Tell the optimizer about an in-flight point using its posterior mean
         as a placeholder result.  This prevents duplicate suggestions when
         multiple channels request points concurrently.
 
-        No-op during the initial dataset phase when the GP has not yet been
-        tell()-initialized (posterior_mean would raise AttributeError).
+        Do nothing until real observations meet the initial-data threshold and
+        at least one exists. Initial random selection does not use the model;
+        a data-free GP cannot supply the posterior mean for a placeholder.
+        :param point: (np.ndarray) One-dimensional position of the pending observation.
+
+        :return: no return value
         """
-        if not self._gp_has_data():
+        # Frank: defer phantoms until the initial-data threshold is met. Initial
+        # suggestions are random and exclude pending positions directly, so early
+        # posterior predictions add work and failure paths without aiding selection.
+        # Still require real data when the configured threshold is zero.
+        if (len(self.gpCAMstream) == 0
+                or len(self.gpCAMstream) < self.gpcam_init_dataset_size):
             return
         # Keep sequential restoration: each point uses the posterior after the
         # preceding phantom was added, unlike the core collector's batch update.

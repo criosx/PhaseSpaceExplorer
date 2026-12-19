@@ -142,8 +142,15 @@ restarted.run()
 ```
 
 `restart=True` (the default) loads saved completed observations. With
-`keep_in_flight=True` (also the default), saved pending trials are registered and
-their GP placeholders restored. With `keep_in_flight=False`, only completed
+`keep_in_flight=True` (also the default), saved pending trials are registered.
+Core restores their GP placeholders during initialization only when completed
+observations meet `gpcam_init_dataset_size` and at least one real observation
+exists. Below that quota, restart loads real data without predicting or adding
+placeholders; pending trials still occupy capacity and are excluded from initial
+sampling on a best-effort basis. The acquisition transition restores their
+placeholders once the initial-data quota is met. Passive ROADMAP uses the same
+real-data threshold, retaining its sequential restoration and training policy.
+With `keep_in_flight=False`, only completed
 observations enter the new model; pending trials and their placeholders are
 dropped. `restart=False` starts without loading previous observations or trials.
 Both options must be booleans. The constructor's former `resume` argument has
@@ -257,7 +264,10 @@ eligibility; rejected readings and counts below `miniter` can require another
 measurement. Completion requires all cells to satisfy the result/count condition,
 no pending trials or queued results, and no pause, cancellation, or measurement
 failure. The former ordinary/refinement passes use the same eligibility rule and
-are now one scheduling process; the `refinement` argument remains for compatibility.
+are now one scheduling process in `gridsearch_optimization_loop()`. The former
+`gridsearch_iterate_over_all_indices(refinement=False)` helper has been folded
+into that method; direct callers should use `gridsearch_optimization_loop()`,
+whose boolean return reports completion rather than attempted dispatch.
 Collected results also update the pending-trial snapshot so completed trials
 are not restored as outstanding work after restart.
 

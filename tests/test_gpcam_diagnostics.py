@@ -34,8 +34,9 @@ class TestGpCAMDiagnostics(unittest.TestCase):
             mock = Mock()
             setattr(gp, name, mock)
             effects.attach_mock(mock, name)
-        gp.gpcam_record_diagnostics = Mock(wraps=gp.gpcam_record_diagnostics)
-        effects.attach_mock(gp.gpcam_record_diagnostics, 'diagnostics')
+        # Observe the diagnostic read itself, including the earlier model refresh
+        # read when testing complete result processing.
+        effects.attach_mock(gp.my_ae.get_hyperparameters, 'diagnostics')
         quiet = patch('builtins.print')
         quiet.start()
         self.addCleanup(quiet.stop)
@@ -69,7 +70,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
         before = gp.gpCAMstream.copy(deep=True)
         gp.gp_iteration = 9
 
-        self.assertIsNone(gp.gpcam_record_diagnostics())
+        self.assertIsNone(gp.gpcam_refresh_outputs())
 
         pd.testing.assert_frame_equal(gp.gpCAMstream[before.columns].iloc[:1], before.iloc[:1])
         measured_columns = ['parameter names', 'position', 'value', 'variance', 'itlabel']
@@ -79,7 +80,8 @@ class TestGpCAMDiagnostics(unittest.TestCase):
         self.assertEqual(gp.gpCAMstream.at[7, 'hy2'], 40.)
         self.assertEqual(gp.gpCAMstream.at[7, 'mutual information'], .125)
         self.assertEqual(gp.gp_iteration, 9)
-        self.assertEqual([c[0] for c in effects.mock_calls], ['diagnostics'])
+        self.assertEqual([c[0] for c in effects.mock_calls],
+                         ['gpcam_prediction', 'diagnostics', 'plot_results'])
         gp.my_ae.tell.assert_not_called()
 
     def test_empty_hyperparameters_still_record_mutual_information(self):
@@ -87,7 +89,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
         gp.gpCAMstream.loc[0] = self.observation(0., 'first')
         gp.my_ae.get_hyperparameters.return_value = np.array([])
 
-        gp.gpcam_record_diagnostics()
+        gp.gpcam_refresh_outputs()
 
         self.assertEqual(gp.gpCAMstream.at[0, 'mutual information'], .125)
         self.assertFalse(any(col.startswith('hy') for col in gp.gpCAMstream.columns))
@@ -117,7 +119,13 @@ class TestGpCAMDiagnostics(unittest.TestCase):
                     gp, effects = self.make_gp(cls)
                     gp.gpCAMstream.loc[0] = self.observation(0., 'existing')
                     gp.skipped_global_training = True
-                    getattr(effects, stage).side_effect = RuntimeError(stage + ' failed')
+                    if stage == 'diagnostics':
+                        # The first read preserves hyperparameters during model
+                        # refresh; the second records post-prediction diagnostics.
+                        gp.my_ae.get_hyperparameters.side_effect = [
+                            np.array([1., 2.]), RuntimeError(stage + ' failed')]
+                    else:
+                        getattr(effects, stage).side_effect = RuntimeError(stage + ' failed')
 
                     if cls is Gp:
                         with self.assertRaisesRegex(RuntimeError, stage + ' failed'):
@@ -136,11 +144,14 @@ class TestGpCAMDiagnostics(unittest.TestCase):
                         gp.trials_in_flight_save_to_file.assert_called_once_with()
                         self.assertEqual(gp.task_dict['status'], 'running')
 
-                    completed_stages = stages[:stages.index(stage) + 1]
+                    completed_stages = ('diagnostics',) + stages[:stages.index(stage) + 1]
                     self.assertEqual([c[0] for c in effects.mock_calls[:len(completed_stages)]],
                                      list(completed_stages))
                     for remaining in stages[stages.index(stage) + 1:]:
-                        getattr(effects, remaining).assert_not_called()
+                        if remaining == 'diagnostics':
+                            gp.my_ae.get_hyperparameters.assert_called_once_with()
+                        else:
+                            getattr(effects, remaining).assert_not_called()
                     self.assertEqual(len(gp.gpCAMstream), 2)
 
     def test_both_callers_record_after_prediction_and_before_plotting_and_saving(self):
@@ -169,7 +180,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
                 self.complete(gp)
 
                 self.assertEqual([c[0] for c in effects.mock_calls], [
-                    'gpcam_train', 'gpcam_prediction', 'diagnostics', 'plot_results',
+                    'diagnostics', 'gpcam_train', 'gpcam_prediction', 'diagnostics', 'plot_results',
                     'results_io', 'trials_in_flight_save_to_file'])
                 gp.gpcam_train.assert_called_once_with(method='local')
                 self.assertTrue(pd.isna(gp.gpCAMstream.iloc[0]['hy0']))
@@ -182,7 +193,6 @@ class TestGpCAMDiagnostics(unittest.TestCase):
 
                 self.complete(gp, initialized=False)
 
-                gp.gpcam_record_diagnostics.assert_not_called()
                 gp.my_ae.get_hyperparameters.assert_called_once_with()
                 gp.gpcam_train.assert_not_called()
                 gp.gpcam_prediction.assert_not_called()

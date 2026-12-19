@@ -43,7 +43,7 @@ class TestInitialization(unittest.TestCase):
         snapshot = Path(directory) / 'results' / 'current_iterations.pkl'
         before = snapshot.read_bytes()
 
-        gp = self.create(directory=directory, restart=True)
+        gp = self.create(directory=directory, restart=True, gpcam_init_dataset_size=1)
 
         self.assertIsNone(gp.my_ae)
         self.assertFalse(gp._initialized)
@@ -107,7 +107,7 @@ class TestInitialization(unittest.TestCase):
                 self.assertIs(original.measurement_results_queue.get_nowait(), queued_result)
                 if optimizer == 'gpcam':
                     self.assertIsNot(restarted.my_ae, model)
-                    np.testing.assert_array_equal(restarted.my_ae.x_data, [[0.], [.5]])
+                    np.testing.assert_array_equal(restarted.my_ae.x_data, [[0.]])
                 else:
                     np.testing.assert_array_equal(restarted.results, original.results)
 
@@ -350,7 +350,7 @@ class TestInitialization(unittest.TestCase):
         self.assertEqual(gp.task_dict['status'], 'running')
 
     def test_failed_initialization_can_retry_without_duplicate_placeholders(self):
-        gp = self.create()
+        gp = self.create(gpcam_init_dataset_size=1)
         gp.gpcam_init_ae()
         gp.gpcam_replace_dataset([SEED])
         gp.register_trial([.5], trial_id='pending')

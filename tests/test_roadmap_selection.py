@@ -40,6 +40,45 @@ class TestRoadmapSelection(unittest.TestCase):
             dict(trial_id='b', parameters={'x': .5}, value=2., variance=.1),
         ])
 
+    def test_below_quota_restart_replay_cancel_and_replacement_skip_phantoms(self):
+        """
+        Preserve pending work across passive recovery without premature predictions.
+
+        :return: no return value
+        """
+        service = self.make_service('gpcam')
+        data = [dict(trial_id='real', parameters={'x': 0.}, value=1., variance=.1)]
+        service.gpcam_replace_dataset(data)
+        service.results_io()
+        service.register_trial([.5], trial_id='pending')
+        service.trials_in_flight_save_to_file()
+        restarted = broker.PSEPointService(
+            exp_par=PARAMETERS, storage_path=service.spath, restart=True,
+            gpcam_init_dataset_size=2,
+        )
+        with patch.object(restarted, 'gpcam_add_pending_observations') as pending, \
+                patch('pse.gp.GPOptimizer.posterior_mean') as mean, \
+                patch('pse.gp.GPOptimizer.posterior_covariance') as covariance, \
+                patch.object(restarted, 'gpcam_train') as train:
+            restarted.initialize()
+            restarted.initialize()
+            with patch('numpy.random.randint', return_value=2):
+                new_id, params, context = restarted.request_point()
+            self.assertEqual(params, {'x': 1.})
+            self.assertIsNone(context['uncertainty_at_suggestion'])
+            restarted.notify_in_flight('pending', {'x': .5})
+            restarted.cancel_trial(new_id)
+            restarted.retrain(data)
+            pending.assert_not_called()
+            mean.assert_not_called()
+            covariance.assert_not_called()
+            train.assert_not_called()
+        self.assertEqual(list(restarted._in_flight), ['pending'])
+        self.assertEqual(restarted.gpCAMstream['trial_id'].tolist(), ['real'])
+        np.testing.assert_array_equal(restarted.my_ae.x_data, [[0.]])
+        saved = pd.read_pickle(Path(restarted.spath) / 'results/current_iterations.pkl')
+        self.assertEqual(saved['trial_id'].tolist(), ['pending'])
+
     def test_selection_registration_and_persistence_remain_inside_lock(self):
         service = self.make_service()
         self.assertIs(type(service).ask_points, Gp.ask_points)

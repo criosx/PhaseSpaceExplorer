@@ -110,6 +110,14 @@ draw on exhaustion; exclusion remains best-effort. Pending counts and
 parameter bounds for continuous suggestions and inserts its usual placeholder.
 Requests do not train; result submission retains the passive training policy.
 
+All passive phantom insertion requires at least one real observation and a
+completed count at or above `gpcam_init_dataset_size`. Below that threshold,
+requests, result processing, initialization/restart, replay, cancellation, and
+dataset replacement retain pending registrations without posterior-mean
+placeholders. A threshold-crossing result enables restoration of remaining
+pending trials. Replacing data with fewer initial observations removes existing
+phantoms and defers their restoration until the threshold is reached again.
+
 Grid requests select missing/below-`miniter` cells by lowest completed `n_iter`,
 excluding pending cells. The shared `_grid_cursor` breaks ties by cyclic distance
 in C-order cell numbering; it advances once after successful registration, even
@@ -183,7 +191,8 @@ explicitly replays `notify_in_flight` for a dropped trial, that command register
 it again; omit replay for trials intentionally abandoned.
 
 ROADMAP's `initialize()` prepares and validates its candidate space, then uses
-the core model-building helper and restores pending placeholders sequentially,
+the core model-building helper and restores pending placeholders sequentially
+once the real-data threshold above is met,
 without adjusting the core loop's iteration counter. Core `Gp.initialize()`
 restores pending placeholders in a batch and counts dispatched trials.
 Repeated initialization is idempotent. HTTP unpause retains that

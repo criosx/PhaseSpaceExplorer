@@ -70,7 +70,8 @@ class TestFactoryResume(FactoryFixtures, unittest.TestCase):
 
     def test_passive_factory_uses_inherited_readiness_and_subclass_initialize(self):
         self.assertNotIn('create_initialized', broker.PSEPointService.__dict__)
-        self.assertIs(broker.PSEPointService.prepare_start_hardware, Gp.prepare_start_hardware)
+        self.assertIs(broker.PSEPointService.prepare_start, Gp.prepare_start)
+        self.assertIs(broker.PSEPointService.gp_hardware_initialization, Gp.gp_hardware_initialization)
         service = broker.PSEPointService.create_initialized(campaign_id='campaign', **self.kwargs())
         self.assertTrue(service._initialized)
         # The default core hook treats externally managed hardware as ready.
@@ -99,6 +100,33 @@ class TestFactoryResume(FactoryFixtures, unittest.TestCase):
                 Gp.create_initialized(**self.kwargs())
         initialize.assert_not_called()
         shutdown.assert_not_called()
+
+    def test_prepare_start_retries_failed_hardware_and_reuses_successful_preparation(self):
+        """
+        Verify failed hardware preparation can retry before reusing ready state.
+
+        :return: no return value
+        """
+        for optimizer in ('gpcam', 'grid'):
+            with self.subTest(optimizer=optimizer):
+                gp = Gp(optimizer=optimizer, **self.kwargs())
+                with patch.object(gp, 'gp_hardware_initialization', side_effect=[False, True]) as hardware, \
+                        patch.object(gp, 'initialize', wraps=gp.initialize) as initialize:
+                    self.assertFalse(gp.prepare_start())
+                    self.assertFalse(gp._hardware_prepared)
+                    self.assertFalse(gp._initialized)
+                    self.assertEqual(gp.task_dict['status'], 'failure - could not initialize hardware')
+                    initialize.assert_not_called()
+
+                    self.assertTrue(gp.prepare_start())
+                    self.assertTrue(gp._hardware_prepared)
+                    self.assertTrue(gp._initialized)
+                    self.assertEqual(gp.task_dict['status'], 'ready')
+                    model = gp.my_ae
+                    self.assertTrue(gp.prepare_start())
+                    self.assertIs(gp.my_ae, model)
+                    self.assertEqual(gp.task_dict['status'], 'ready')
+                    self.assertEqual(hardware.call_count, 2)
 
     def test_factory_model_failure_releases_successfully_prepared_hardware(self):
         with patch.object(Gp, 'gp_hardware_initialization', return_value=True), \

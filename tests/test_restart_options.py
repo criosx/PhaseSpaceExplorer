@@ -59,7 +59,7 @@ class RestartFixtures:
         :return: (Gp) Newly constructed object before model initialization.
         """
         return cls(exp_par=PARAMETERS, storage_path=original.spath, optimizer=original.optimizer,
-                   restart=True, keep_in_flight=keep_in_flight)
+                   restart=True, keep_in_flight=keep_in_flight, gpcam_init_dataset_size=2)
 
 
 class TestRestartOptions(RestartFixtures, unittest.TestCase):
@@ -208,6 +208,7 @@ class TestRestartOptions(RestartFixtures, unittest.TestCase):
                 response = client.post('/start_pse', json={
                     'exp_par': PARAMETERS, 'storage_path': original.spath,
                     'restart': True, 'keep_in_flight': keep,
+                    'gpcam_init_dataset_size': 2,
                 })
                 self.assertEqual(response.status_code, 200)
                 server.p.join(timeout=5)

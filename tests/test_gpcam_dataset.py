@@ -33,7 +33,7 @@ class TestGpCAMDataset(unittest.TestCase):
         effects = Mock()
         effects.attach_mock(gp.my_ae.tell, 'tell')
         effects.attach_mock(gp.my_ae.posterior_mean, 'mean')
-        for name in ('gpcam_train', 'gpcam_prediction', 'gpcam_record_diagnostics',
+        for name in ('gpcam_train', 'gpcam_prediction', 'gpcam_refresh_outputs',
                      'plot_results', 'results_io', 'trials_in_flight_save_to_file'):
             mock = Mock()
             setattr(gp, name, mock)
@@ -207,7 +207,8 @@ class TestGpCAMDataset(unittest.TestCase):
         for item, position in zip(gp.my_ae.tell.call_args_list[1:], pending.values()):
             np.testing.assert_array_equal(item.args[0], [position])
             self.assertEqual(item.kwargs, {'append': True})
-        gp.gpcam_record_diagnostics.assert_not_called()
+        gp.gpcam_refresh_outputs.assert_not_called()
+        self.assertFalse(any(col.startswith('hy') for col in gp.gpCAMstream.columns))
 
     def test_roadmap_small_and_empty_datasets_skip_training_but_still_save(self):
         for points in (DATA[:1], []):
@@ -223,12 +224,12 @@ class TestGpCAMDataset(unittest.TestCase):
                 self.assertEqual(gp.gp_iteration, len(points))
                 self.assertIn('pending', gp._in_flight)
                 if points:
-                    gp.my_ae.posterior_mean.assert_called_once()
+                    gp.my_ae.posterior_mean.assert_not_called()
                 else:
                     self.assertIsNone(gp.my_ae.x_data)
                 gp.gpcam_train.assert_not_called()
                 gp.gpcam_prediction.assert_not_called()
-                gp.gpcam_record_diagnostics.assert_not_called()
+                gp.gpcam_refresh_outputs.assert_not_called()
                 gp.results_io.assert_called_once_with()
                 gp.trials_in_flight_save_to_file.assert_called_once_with()
 
@@ -247,7 +248,7 @@ class TestGpCAMDataset(unittest.TestCase):
         self.assertEqual(gp.task_dict['status'], 'running')
         gp.gpcam_train.assert_not_called()
         gp.gpcam_prediction.assert_not_called()
-        gp.gpcam_record_diagnostics.assert_not_called()
+        gp.gpcam_refresh_outputs.assert_not_called()
         gp.plot_results.assert_not_called()
         gp.results_io.assert_called_once_with()
         gp.trials_in_flight_save_to_file.assert_called_once_with()
@@ -258,8 +259,8 @@ class TestGpCAMDataset(unittest.TestCase):
         self.assertEqual(len(gp.gpCAMstream), 1)
         self.assertEqual(gp.gp_iteration, 1)
         self.assertEqual(gp.gpCAMstream.iloc[0]['value'], 7.)
-        # Only the arriving result and the remaining pending phantom are present.
-        np.testing.assert_array_equal(gp.my_ae.x_data, [[.25, .5], [.5, .25]])
+        # Below the initial quota, retain pending identity without a phantom.
+        np.testing.assert_array_equal(gp.my_ae.x_data, [[.25, .5]])
         self.assertEqual(np.asarray(gp.my_ae.y_data).reshape(-1)[0], 7.)
         gp.gpcam_train.assert_not_called()
         self.assertEqual(gp.results_io.call_count, 2)
@@ -291,7 +292,7 @@ class TestGpCAMDataset(unittest.TestCase):
 
                 self.assertEqual(gp.task_dict['status'], 'running')
                 self.assertEqual(len(gp.gpCAMstream), 2)
-                gp.gpcam_record_diagnostics.assert_not_called()
+                gp.gpcam_refresh_outputs.assert_not_called()
                 gp.results_io.assert_called_once_with()
                 gp.trials_in_flight_save_to_file.assert_called_once_with()
 

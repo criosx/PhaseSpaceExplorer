@@ -88,11 +88,9 @@ class TestGpCAMObservations(unittest.TestCase):
         self.assertEqual(gp.gpCAMstream.iloc[0]['variance'], gp.signal_estimate * 1e-6)
         self.assertEqual(gp.gpCAMstream.iloc[0]['itlabel'], 0)
         self.assertEqual([c[0] for c in effects.mock_calls], [
-            'tell', 'tell', 'tell', 'results_io', 'trials_in_flight_save_to_file'])
+            'tell', 'results_io', 'trials_in_flight_save_to_file'])
         self.assertFalse(gp.my_ae.tell.call_args_list[0].kwargs['append'])
-        self.assertTrue(gp.my_ae.tell.call_args_list[1].kwargs['append'])
-        np.testing.assert_array_equal(gp.my_ae.tell.call_args_list[1].args[0], [[.5]])
-        np.testing.assert_array_equal(gp.my_ae.tell.call_args_list[2].args[0], [[1.]])
+        gp.my_ae.posterior_mean.assert_not_called()
 
         effects.reset_mock()
         def check_training_status(method):
@@ -104,6 +102,8 @@ class TestGpCAMObservations(unittest.TestCase):
             'tell', 'tell', 'gpcam_train', 'gpcam_prediction', 'plot_results',
             'results_io', 'trials_in_flight_save_to_file'])
         gp.gpcam_train.assert_called_once_with(method='local')
+        self.assertTrue(gp.my_ae.tell.call_args_list[1].kwargs['append'])
+        np.testing.assert_array_equal(gp.my_ae.tell.call_args_list[1].args[0], [[1.]])
         self.assertEqual(gp.task_dict['status'], 'running')
         self.assertEqual(gp.gpCAMstream.iloc[-1]['hy0'], 1.)
         self.assertEqual(gp.gpCAMstream.iloc[-1]['mutual information'], .125)

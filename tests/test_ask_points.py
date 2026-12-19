@@ -115,13 +115,13 @@ class TestAskPoints(unittest.TestCase):
             events.attach_mock(ask, 'ask')
             events.attach_mock(work, 'dispatch')
             events.attach_mock(receive, 'collect')
-            self.assertTrue(gp.gridsearch_iterate_over_all_indices())
+            self.assertTrue(gp.gridsearch_optimization_loop())
             self.assertEqual([c[0] for c in events.mock_calls], ['ask', 'dispatch', 'collect', 'ask'])
             self.assertEqual(ask.call_args_list, [call(n=1), call(n=1)])
             self.assertEqual(work.call_args.args[1], 0)
             gp.n_iter[0, 0] = 2
             ask.reset_mock()
-            self.assertFalse(gp.gridsearch_iterate_over_all_indices(refinement=True))
+            self.assertTrue(gp.gridsearch_optimization_loop())
             ask.assert_called_once_with(n=1)
             self.assertEqual(gp._grid_cursor, 1)
 
@@ -132,7 +132,7 @@ class TestAskPoints(unittest.TestCase):
                 gp.task_dict.update(paused=flag == 'paused', cancelled=flag == 'cancelled')
                 gp.measurement_aborted = flag == 'aborted'
                 with patch.object(gp, 'ask_points') as ask:
-                    self.assertFalse(gp.gridsearch_iterate_over_all_indices())
+                    self.assertFalse(gp.gridsearch_optimization_loop())
                 ask.assert_not_called()
 
     def test_grid_loop_waits_when_parallel_capacity_is_full(self):
@@ -146,7 +146,7 @@ class TestAskPoints(unittest.TestCase):
 
         with patch.object(gp, 'ask_points') as ask, \
                 patch('pse.gp.time.sleep', side_effect=cancel_while_waiting) as sleep:
-            self.assertFalse(gp.gridsearch_iterate_over_all_indices())
+            self.assertFalse(gp.gridsearch_optimization_loop())
         ask.assert_not_called()
         sleep.assert_called_once_with(5)
 

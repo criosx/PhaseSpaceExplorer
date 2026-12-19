@@ -82,6 +82,7 @@ class TestGpCAMPending(unittest.TestCase):
                 }
                 gp.register_trial([0., 1.], trial_id='first')
                 gp.register_trial([1., 0.], trial_id='second')
+                gp.gpcam_init_dataset_size = 1
                 events = Mock()
                 gp.gpcam_init_ae = events.initialize
                 gp.gpcam_add_pending_observations = events.pending
@@ -128,8 +129,39 @@ class TestGpCAMPending(unittest.TestCase):
         gp.my_ae.posterior_mean.assert_not_called()
         gp.my_ae.tell.assert_not_called()
 
+    def test_roadmap_phantoms_require_initial_quota_and_nonempty_real_data(self):
+        """
+        Verify pending counts never bypass the real-data threshold for phantoms.
+
+        :return: no return value
+        """
+        for completed, quota, allowed in ((0, 0, False), (0, 2, False),
+                                           (1, 2, False), (2, 2, True),
+                                           (3, 2, True), (1, 0, True)):
+            with self.subTest(completed=completed, quota=quota):
+                gp = self.make_gp(broker_worker.PSEPointService)
+                gp.gpcam_init_dataset_size = quota
+                for i in range(completed):
+                    gp.gpCAMstream.loc[i] = {
+                        'parameter names': ['x', 'y'], 'position': np.array([0., 0.]),
+                        'value': 3., 'variance': .01, 'mutual information': None,
+                        'itlabel': i, 'trial_id': str(i),
+                    }
+                gp.register_trial([0., 1.], trial_id='pending')
+                gp.gp_iteration = 100
+                gp.my_ae.posterior_mean.return_value = {'m(x)': np.array([.75])}
+
+                gp._phantom_tell(np.array([0., 1.]))
+
+                self.assertEqual(gp.my_ae.posterior_mean.call_count, int(allowed))
+                self.assertEqual(gp.my_ae.tell.call_count, int(allowed))
+                self.assertEqual(list(gp._in_flight), ['pending'])
+                self.assertEqual(len(gp.gpCAMstream), completed)
+                gp.gpcam_train.assert_not_called()
+
     def test_roadmap_restore_recalculates_mean_after_each_phantom(self):
         gp = self.make_gp(broker_worker.PSEPointService)
+        gp.gpcam_init_dataset_size = 1
         gp.gpCAMstream.loc[0] = {
             'parameter names': ['x', 'y'], 'position': np.array([0., 0.]),
             'value': 3., 'variance': .01, 'mutual information': None, 'itlabel': 0,

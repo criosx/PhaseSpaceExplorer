@@ -1,11 +1,50 @@
 # PhaseSpaceExplorer agent handover
 
-Updated: 2026-12-18. All repository paths below are relative to the project root.
-Current baseline: commit `3b3505a` (`splitting pse gpcam optimization loop into
-separate functions that can be reused`); working tree was clean before this
-line of work. It now includes the registry migration, pending-restart recovery,
-grid-cursor, explicit-initialization, and factory/resume follow-ups; preserve uncommitted work.
-Recheck before making changes.
+Updated: 2026-12-19. All repository paths below are relative to the project root.
+Current baseline: commit `c0ad696` (`splitting pse gpcam optimization loop into
+separate functions that can be reused`, 2026-12-18). The shared numerical helpers,
+registry/restart/lifecycle work, unified core scheduling, and all three selection
+alignment steps below are committed. At session start, tracked files were clean;
+`archive/README.md`, `archive/roadmap.py`, and `archive/test_roadmap_acquisition.py`
+were untracked. Preserve these archived files. Recheck status before making changes.
+
+## Current state and continuation (2026-12-19)
+
+- Core `Gp` now owns the shared numerical operations, pending-trial registry,
+  persistence, and point-selection policy. Passive ROADMAP delegates to these
+  core APIs while retaining external experiment ownership and its own locking,
+  training, failure handling, and broker orchestration. Core remains independent
+  of ROADMAP and RabbitMQ.
+- Selection alignment steps 1–3 are complete. Both callers use
+  `Gp.ask_points(n=1, bounds=None, start_index=None)` (with their requested batch
+  size/bounds). GP initial sampling uses completed observation count, random
+  feasible/discrete candidates, and best-effort exclusions. Grid selection ranks
+  eligible nonpending cells by lowest completed count, then cursor distance;
+  it never falls back to duplicate or completed-cell suggestions.
+- Suggestions themselves do not register trials, advance cursors/counters,
+  insert placeholders, train, or persist. Core scheduling and passive requests
+  retain those responsibilities. The core scheduler processes queued results
+  first; passive requests do not invoke that scheduler or its acquisition
+  readiness transition.
+- Passive `request_point()` returns `None` for an empty selection. The broker
+  logs this normally and emits no suggestion, retry, or shutdown. Completion
+  and temporary pending-work blocking remain indistinguishable at this API;
+  structured outcomes and a broker protocol change are explicitly deferred.
+  The proposed repeated-grid-suggestion flag was canceled and is not present.
+- Remaining discussion: agree on progress semantics before sharing progress
+  reporting. Retaining ROADMAP's original pre-filter candidate set remains
+  deferred, as do historical issues 3 (hardware lifecycle) and 6 (large grids).
+  The subsequent grid-loop, initial-sampler, output-diagnostics, and hardware
+  preparation cleanups are recorded below; no further integration step has been selected.
+- This session reviewed the committed integration, refreshed the handover,
+  folded the grid scheduler into its optimization-loop entry point, simplified
+  the initial sampler's retry policy, inlined output diagnostics, and folded
+  hardware readiness into prepare_start(), removed unused asynchronous training,
+  and inlined the passive service's real-observation guard.
+  Core restart and all passive ROADMAP phantom paths now also defer phantoms
+  until the real-observation initial-data quota is met, requiring nonempty data.
+  Detailed dated entries below are historical
+  records, not instructions to restore superseded policies or lifecycle APIs.
 
 ## Purpose and user decisions
 
@@ -190,7 +229,15 @@ an independently bounded plotting grid. This was a proposal, not approved work.
 
 ## Validation and environment
 
-Latest validation on 2026-12-18: **all 264 active tests passed** after removing the
+Latest validation on 2026-12-19 after the cleanups, core initial-phase restart
+fix, and ROADMAP phantom-threshold alignment below, on top of `c0ad696`:
+**all 317 active tests passed**
+using the phasespace environment and the command below. This confirms the
+committed shared selection, core scheduling, passive service, registry/restart,
+and lifecycle regression suite. Optional transports are mocked where required;
+no live RabbitMQ, Protocol Studio, browser, or physical hardware was tested.
+
+Earlier validation on 2026-12-18: **all 264 active tests passed** after removing the
 GUI's two-poll idle grace period. Added coverage verifies that the first idle
 poll releases pending Start/Resume controls regardless of a legacy counter value,
 and repeated idle polls leave control keys unchanged. Earlier, eight regressions
@@ -238,19 +285,21 @@ checks verified legacy configuration load/save. No live RabbitMQ or physical
 hardware integration was tested. Expected test warnings include empty-initial-GP
 warnings from gpCAM and logs from intentional invalid-constraint cases.
 
-## Current work: share core and ROADMAP numerical operations
+## Integration history: share core and ROADMAP numerical operations
 
-The extraction history below records earlier lifecycle APIs. The latest-session
-section and user decisions above supersede older mentions of constructor
+The extraction history below records earlier lifecycle APIs and selection
+policies. The current-state section and user decisions above, together with the
+latest dated implementation entries, supersede older mentions of constructor
 `resume`, configuration-bearing `prepare_resume(**configuration)`, automatic
-server execution on resume, or server startup hooks taking `from_pause`.
+server execution on resume, server startup hooks taking `from_pause`, separate
+initial-selection policies, or grid skip/wrap/duplicate fallback.
 
 The user requested incremental refactoring of `Gp.gpcam_optimization_loop()`
 and the passive service's `submit_result()`, preserving each caller's scheduling,
 training, exception handling, persistence order, and local edits.
 
-Completed in this line of work (the registry migration, pending-restart recovery,
-and grid-cursor separation follow the baseline and are in the working tree):
+Completed in this line of work (now committed through the current baseline;
+the descriptions below record behavior at the time of each extraction):
 
 - Extracted `gpcam_collect_measurement()` and `gridsearch_collect_measurement()`
   from their loop closures into methods on `Gp`.
@@ -1146,6 +1195,247 @@ untouched. Other review simplifications remain unimplemented.
 - Validation: all 312 tests pass; `git diff --check` is clean. No live RabbitMQ,
   Protocol Studio, or physical hardware testing was performed.
 
+## Latest cleanup: single grid optimization loop (2026-12-19)
+
+- At the user's request, folded `Gp.gridsearch_iterate_over_all_indices()` into
+  `Gp.gridsearch_optimization_loop()`. The former helper had one production
+  caller, an unused `refinement` argument, and an attempted-dispatch return value
+  that its caller discarded. Removed the helper, argument, and `worked` flag.
+- The optimization loop retains result-first collection, capacity/pending waits,
+  shared selection, dispatch/cursor behavior, pending-file cleanup, interruption
+  handling, and the existing strict completion boolean. Direct callers of the
+  removed helper should call `gridsearch_optimization_loop()` without arguments;
+  its return value means completion, not whether a dispatch was attempted.
+- Updated existing helper-call tests to exercise the combined loop and assert
+  completion, including an already-complete second invocation and delayed-result
+  collection with no dispatch. README and method documentation are current.
+- Validation: all 312 active tests pass in the phasespace environment;
+  `git diff --check` is clean. ROADMAP and archive files were unchanged. No live
+  broker or hardware testing was performed.
+
+## Latest review: further Gp cleanup opportunities (2026-12-19)
+
+The user requested review before further implementation. No additional production
+or test changes were made; the preceding grid-loop cleanup remains in the working
+tree. Findings are recommendations, not approved changes:
+
+- Best candidate: simplify `gpcam_sample_initial_point()`. Its sole production
+  caller is `gpcam_ask_points()`, which always supplies a pool, exclusions,
+  `max_attempts=20`, and `resample_on_exhaustion=True`. The ten-attempt default
+  and last-attempt fallback still have direct tests but no current production
+  caller. Prefer retaining a small sampling helper with the agreed twenty-draw
+  plus extra-draw policy, removing obsolete policy switches if the user agrees
+  to narrow this public API. Preserve best-effort exclusion and batch behavior.
+- Optional fold: `gpcam_record_diagnostics()` has one production caller,
+  `gpcam_refresh_outputs()`. Inlining it there removes a method without changing
+  predict/diagnostics/plot order. Its independently callable diagnostic operation
+  remains meaningful, so the benefit is modest; direct tests/API references
+  would need adjustment. Do not add diagnostics to passive `retrain()`.
+- Optional fold: `prepare_start_hardware()` has one repository production caller,
+  `prepare_start()`. Its idempotence guard can move there while retaining
+  `gp_hardware_initialization()` as the physical-hardware hook. However, it is
+  also a documented lifecycle extension point; removing it changes the API for
+  external subclasses. Keep hardware-before-model order and `_hardware_prepared`.
+- Keep `ask_points()` / `gpcam_ask_points()` separate: the latter contains the
+  GP initial/acquisition policy, while the former dispatches by optimizer and
+  contains grid selection. Folding would enlarge a mixed-optimizer method.
+- Keep queue collectors separate from direct result processors. This was an
+  explicit prior user decision; direct processing is documented and GP queue
+  deferral uses a callback evaluated after recording/bookkeeping.
+- Keep `_finish_restart()`, discrete-point validation, pending helpers, and
+  output refresh: core and passive initialization/processing share these, with
+  intentionally different orchestration around them. Keep `initialize()`,
+  `prepare_start()`, `prepare_resume()`, and `run()` as distinct lifecycle phases.
+- `gpcam_train_async()` has no repository callers. Removing or deprecating it
+  would be a separate public-API decision, not a consequence of the refactor.
+  Historical hardware-lifecycle and large-grid work remain deferred.
+
+This was a static caller/code/test review. The suite was not rerun because only
+this review record changed; the immediately preceding cleanup passed all 312 tests.
+
+## Latest cleanup: fixed initial-sampling retry policy (2026-12-19)
+
+- At the user's request, simplified `gpcam_sample_initial_point()` to always
+  attempt up to twenty exclusion-aware draws, returning immediately on success,
+  followed by one unrestricted fallback draw if all twenty fail. Removed the
+  `max_attempts` and `resample_on_exhaustion` arguments and their obsolete branches.
+- Retained optional candidate/exclusion inputs, the evaluation-grid default,
+  empty-exclusion handling, returned pool-element identity, and absence of model,
+  registration, or counter side effects. Updated `gpcam_ask_points()` only to
+  omit the removed keyword arguments; its selection and batch policy is unchanged.
+- Replaced the old ten-draw test with direct coverage for success on attempt
+  twenty without a fallback and a distinct twenty-first draw after exhaustion.
+  The fallback test excludes the entire pool, confirming the final draw is
+  unrestricted. Existing batch, core, and passive selection regressions remain.
+- Other methods reviewed above remain unchanged. Further folds are not approved.
+  Validation: all 313 active tests pass; `git diff --check` is clean, and the
+  removed options have no remaining references in active `pse` or `tests` code.
+  No live broker or hardware testing was performed.
+
+## Latest cleanup: diagnostics inside output refresh (2026-12-19)
+
+- At the user's request, folded `gpcam_record_diagnostics()` into
+  `gpcam_refresh_outputs()` and removed the standalone method. The refresh still
+  predicts first, records current hyperparameters and mutual information on the
+  final real-observation row, then plots. Other production methods are unchanged
+  from the preceding sampler cleanup; training and persistence remain caller-owned.
+- Updated diagnostics tests to call the combined operation and observe the
+  underlying hyperparameter read. Coverage retains final-row/index-label targeting,
+  preservation of earlier rows and unrelated columns, empty hyperparameters,
+  fresh prediction diagnostics before plotting, and core/passive failure policies
+  at training, prediction, diagnostics, and plotting stages. Tests distinguish
+  the model-refresh hyperparameter read from the later diagnostic read.
+- Dataset replacement tests now assert that `retrain()` does not call the output
+  refresh, and that its populated replacement stream gains no hyperparameter
+  diagnostic columns. Passive retraining retains its existing predict/plot path.
+- Validation: all 313 active tests pass; `git diff --check` is clean. No references
+  to the removed method remain in active `pse`, `tests`, or README code/text.
+  ROADMAP production files are unchanged. No live broker or hardware was tested.
+  The other review recommendations remain unimplemented.
+
+## Latest cleanup: hardware readiness inside start preparation (2026-12-19)
+
+- At the user's request, folded `prepare_start_hardware()` into `prepare_start()`
+  and removed the former method. `gp_hardware_initialization()` remains the
+  subclass hardware hook. The hardware-readiness guard still calls it only when
+  `_hardware_prepared` is False and sets readiness only after success, before
+  invoking virtual `initialize()`. Hardware failure retains the existing failure
+  status/False return and skips model initialization; successful preparation ends
+  ready without launching a loop. Other production methods are unchanged.
+- Updated passive inheritance assertions to cover `prepare_start()` and the
+  hardware hook. Added a direct preparation regression in GP and grid modes:
+  failed hardware leaves readiness unset and skips the model, retry succeeds,
+  and repeated preparation retains the model without calling hardware again.
+  Existing factory tests retain subclass ordering, cleanup on model errors,
+  prepared-run reuse, pause/resume, and passive startup coverage.
+- Validation: all 314 active tests pass; `git diff --check` is clean. No references
+  to `prepare_start_hardware` remain in active `pse`, `tests`, or README code/text.
+  ROADMAP production files are unchanged. No live broker or hardware was tested.
+  External subclasses overriding the removed wrapper must use the retained
+  hardware hook (or override `prepare_start()` for lifecycle orchestration).
+
+## Latest cleanup: remove unused asynchronous training (2026-12-19)
+
+- At the user's request, removed `Gp.gpcam_train_async()`, an unused leftover
+  from an older implementation. It had no repository callers or tests. Making
+  asynchronous training usable would require broader structural changes; that
+  work is outside the current scope. No replacement API was introduced.
+- Other production methods and tests are unchanged from the preceding cleanup.
+  Validation: all 314 active tests pass; `git diff --check` is clean. No
+  `gpcam_train_async` or `train_async` references remain in active `pse`, `tests`,
+  `README.md`, or `README_MSG.md`. No live broker or hardware was tested.
+
+## Latest cleanup: inline passive real-observation guard (2026-12-19)
+
+- At the user's request, folded `PSEPointService._gp_has_data()` into its sole
+  caller, `_phantom_tell()`. Removed the helper and directly return when
+  `gpCAMstream` is empty. The guard still depends on real observations, not
+  pending work or the configured initial-data quota. Sequential posterior-mean
+  placeholder insertion is unchanged. Updated `_phantom_tell()` documentation
+  to describe the guard and match the established parameter/return format.
+- Existing tests cover data-free placeholder suppression, pending restoration
+  without real data, and sequential posterior recalculation with real data;
+  no new tests were needed for this fold. Other production methods are unchanged.
+- Validation: all 314 active tests pass; `git diff --check` is clean. No references
+  to `_gp_has_data` remain in active `pse`, `tests`, or README code/text. No live
+  broker or hardware was tested.
+
+## Latest fix: core restart below the initial-data quota (2026-12-19)
+
+- The user identified premature phantom prediction during core file restart.
+  `Gp.initialize()` now restores pending placeholders only when completed real
+  observations meet `gpcam_init_dataset_size` and at least one real observation
+  exists. Pending registrations/labels, scheduled-iteration accounting, saved
+  observations, restart keep/drop semantics, and initialization idempotence remain.
+  Below quota, model initialization tells only real data and makes no predictions.
+  Once the quota is met, the existing core acquisition transition refreshes real
+  data, restores pending placeholders, trains, predicts, and sets readiness.
+- Added a real-file restart regression for pending-only and one-result-below-quota
+  cases, plus an empty dataset with a zero initial quota. It checks no posterior
+  mean/covariance, placeholder insertion, prediction, or training; random initial
+  suggestions when applicable; retained IDs/labels/counts and snapshot bytes;
+  real-only model data; and repeated initialization without replacement.
+- Updated earlier recovery expectations for below-quota model data. Tests whose
+  purpose is positive placeholder restoration/retry now explicitly meet the
+  initial quota, including HTTP keep/drop recovery. README and initialize()
+  documentation describe the new boundary.
+- Scope is core initialization only. Passive ROADMAP still overrides initialize()
+  and restores phantoms whenever real data exist, including below quota in other
+  service paths. The user has raised that policy for discussion, but this request
+  authorized fixing core restart first; no ROADMAP production changes were made
+  for this fix. Shared low-level placeholder helper behavior is unchanged.
+- Validation: all 315 active tests pass; `git diff --check` is clean. No live
+  broker or physical hardware was tested.
+
+## Latest fix: passive phantom initial-data threshold (2026-12-19)
+
+- At the user's request, `_phantom_tell()` now returns unless at least one real
+  observation exists and completed observations meet `gpcam_init_dataset_size`.
+  This single guard governs all six passive call sites: initialize/restart,
+  request, result submission, cancellation, replay, and dataset replacement.
+  Pending counts and `gp_iteration` never satisfy the threshold. Sequential
+  restoration at/above quota, locking, registration, and training order remain.
+- Added a code comment attributed to **Frank**, as requested, explaining that
+  random initial suggestions already exclude pending positions directly and
+  early posterior predictions add computation/failure paths without aiding
+  selection. Zero quota still requires a real observation for phantoms.
+- Added threshold-boundary coverage (empty with zero/nonzero quota, below/at/above
+  quota, and nonempty with zero quota) and a real-file service regression covering
+  below-quota restart, initial request, idempotent replay, cancellation, and
+  replacement without placeholder or posterior mean/covariance calls. Pending
+  identities and saved snapshots remain intact.
+- Updated result-submission tests to skip early phantoms and verify restoration
+  when the second result meets the threshold. Updated empty-replacement/late-result
+  expectations and explicitly configured quota in positive restart/sequential
+  restoration fixtures. Core/passive README documentation reflects the shared
+  threshold; older entries describing different initial thresholds are historical.
+- Validation: all 317 active tests pass; `git diff --check` is clean. No live
+  broker or hardware was tested. Core production code is unchanged by this fix.
+  Zero-quota training/acquisition behavior outside phantom insertion is unchanged;
+  core and passive callers retain their distinct training/readiness orchestration.
+
+## Proposed next implementation: shared acquisition readiness (2026-12-19)
+
+The user requested an implementation plan, not implementation yet. The intended
+direction is to move readiness ownership into `gpcam_ask_points()` and
+`gpcam_record_observation()`, supported by shared readiness/transition helpers,
+and remove duplicate orchestration from the core scheduler and passive service.
+
+Planning constraints identified during code review:
+
+- Distinguish enough real data (nonempty and initial quota met) from successful
+  acquisition preparation/training. Keep a success marker tied to the current
+  model; a count-only predicate cannot represent a failed transition. Readiness
+  queries should be side-effect free; preparation is an explicit shared operation.
+- Recording the threshold-crossing result should prepare acquisition; asking
+  must also handle eligible but unprepared restart/replacement models, without
+  silently using an untrained model or reverting to random indefinitely.
+- Shared preparation must define real-data refresh, pending restoration, global
+  training/prediction order and success/failure semantics. Exclude the newly
+  completed result from pending restoration: core currently completes its trial
+  after recording, while passive submission completes it before recording.
+- Ordinary trained-model data refreshes must retain the established phase;
+  full reconstruction, empty data, and dataset replacement invalidate readiness.
+  Retained-object resume preserves it. Recovery/replay/cancellation/retrain paths
+  must use consistent invalidation and preparation rules.
+- Core queue deferral and passive per-result updates remain distinct caller
+  policies unless separately changed. Preserve training cadence, batch versus
+  sequential phantoms, exception/persistence ownership, and lack of duplicate
+  transition/cadence training. Expensive work may be explicitly deferred by core
+  processing; the recorder must not inspect a queue itself.
+- Ask is currently documented as read-only; lazy preparation would change that
+  contract and must be documented and tested. It still must not register,
+  dispatch, advance counters/cursors, or persist. Lifecycle pause/cancel/capacity/
+  total-budget controls stay with schedulers rather than the readiness predicate.
+- Regression plan: direct point-service calls without the core loop; below/at/
+  above quota; zero-quota empty data; eligible restart/replacement asks; failed
+  training retry without duplicate observations/placeholders; queued core results;
+  pause/resume; passive lock and error handling; and replacement falling below
+  quota. Update both READMEs, method docs, and handover alongside implementation.
+
+No production or test changes were made for this planning review. The latest
+runtime validation remains the preceding 317-test passing suite.
+
 ## Context to read next
 
 - [README.md](README.md): current core APIs, installation, persistence, and GUI.
@@ -1156,5 +1446,5 @@ untouched. Other review simplifications remain unimplemented.
   marked historical. Do not implement its old broker/hardware plans as current
   requirements.
 
-Resume by checking git status, this current-work section, and the user's next
+Resume by checking git status, the current-state section, and the user's next
 request. Historical deferred issues remain deferred unless explicitly requested.

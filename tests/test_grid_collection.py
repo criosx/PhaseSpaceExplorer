@@ -162,7 +162,7 @@ class TestGridCollection(unittest.TestCase):
         with patch.object(gp, 'gridsearch_collect_measurement',
                           wraps=gp.gridsearch_collect_measurement) as collect, \
                 patch.object(gp, 'work_on_iteration') as dispatch:
-            self.assertFalse(gp.gridsearch_iterate_over_all_indices())
+            self.assertTrue(gp.gridsearch_optimization_loop())
 
         collect.assert_called_once_with()
         dispatch.assert_not_called()

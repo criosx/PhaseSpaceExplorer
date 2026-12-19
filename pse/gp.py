@@ -431,8 +431,11 @@ class Gp:
         Prepare model state after construction or file-based restart.
 
         Construction loads configuration, observations, and pending registrations.
-        This separate phase creates the optimizer and restores pending model
-        state. Grid mode needs no model. Successful fresh/drop initialization
+        This separate phase creates the optimizer. Pending model placeholders
+        are restored only when real observations meet the initial-data quota
+        and at least one real observation exists. Below that quota, pending
+        registrations remain available without predictions or placeholder tells.
+        Grid mode needs no model. Successful fresh/drop initialization
         commits its pending snapshot. Hardware, training, other outputs, and
         observation persistence remain with callers. Failed initialization can be retried.
 
@@ -443,7 +446,8 @@ class Gp:
         if self.optimizer == 'gpcam':
             self.gpcam_init_ae()
             self.gp_iteration += len(self._in_flight)
-            if self._in_flight and len(self.gpCAMstream):
+            if (self._in_flight and len(self.gpCAMstream) > 0
+                    and len(self.gpCAMstream) >= self.gpcam_init_dataset_size):
                 self.gpcam_add_pending_observations(
                     [trial.position for trial in self._in_flight.values()])
         self._finish_restart()
@@ -462,30 +466,21 @@ class Gp:
             self.trials_in_flight_save_to_file()
             self._reset_pending_snapshot = False
 
-    def prepare_start_hardware(self):
-        """
-        Prepare active hardware once before model initialization.
-
-        :return: (bool) True if hardware is already prepared or preparation succeeds, False otherwise.
-        """
-        if not self._hardware_prepared:
-            if not self.gp_hardware_initialization():
-                return False
-            self._hardware_prepared = True
-        return True
-
     def prepare_start(self):
         """
         Prepare execution while preserving hardware-before-model ordering.
         Already prepared hardware and initialized model state are reused.
+        Subclasses implement physical setup through gp_hardware_initialization().
         Successful preparation leaves status ready without starting a loop.
 
         :return: (bool) True after successful preparation, False if hardware preparation fails.
                  Model initialization errors propagate to the caller.
         """
-        if not self.prepare_start_hardware():
-            self.task_dict['status'] = 'failure - could not initialize hardware'
-            return False
+        if not self._hardware_prepared:
+            if not self.gp_hardware_initialization():
+                self.task_dict['status'] = 'failure - could not initialize hardware'
+                return False
+            self._hardware_prepared = True
         self.task_dict['status'] = 'running'
         self.initialize()
         self.task_dict['status'] = 'ready'
@@ -931,20 +926,6 @@ class Gp:
         pred_var = np.atleast_1d([self.signal_estimate * 1e-7] * points.shape[0])
         self.my_ae.tell(points, pred_mean, pred_var, append=True)
 
-    def gpcam_record_diagnostics(self):
-        """
-        Record current hyperparameters and mutual information on the last row.
-
-        Requires a nonempty observation stream. Callers decide when to train
-        and predict, and own plotting, persistence, and error handling.
-
-        :return: no return value
-        """
-        hypars = self.my_ae.get_hyperparameters().tolist()
-        for i, val in enumerate(hypars):
-            self.gpCAMstream.at[self.gpCAMstream.index[-1], f"hy{i}"] = val
-        self.gpCAMstream.at[self.gpCAMstream.index[-1], 'mutual information'] = self.mutual_information_gpcam
-
     def gpcam_refresh_outputs(self):
         """
         Predict, record diagnostics on the last observation, and plot.
@@ -956,7 +937,10 @@ class Gp:
         :return: no return value
         """
         self.gpcam_prediction()
-        self.gpcam_record_diagnostics()
+        hypars = self.my_ae.get_hyperparameters().tolist()
+        for i, val in enumerate(hypars):
+            self.gpCAMstream.at[self.gpCAMstream.index[-1], f"hy{i}"] = val
+        self.gpCAMstream.at[self.gpCAMstream.index[-1], 'mutual information'] = self.mutual_information_gpcam
         self.plot_results()
 
     def gpcam_collect_measurement(self, gpcam_initialized=False):
@@ -1035,39 +1019,31 @@ class Gp:
         self.trials_in_flight_save_to_file()
         return
 
-    def gpcam_sample_initial_point(self, candidate_points=None, excluded_points=None,
-                                   max_attempts=10, resample_on_exhaustion=False):
+    def gpcam_sample_initial_point(self, candidate_points=None, excluded_points=None):
         """
         Draw an initial candidate, avoiding supplied positions if possible.
 
         Supply excluded positions as rows. Defaults to the evaluation grid.
-        After max_attempts unsuccessful draws,
-        return the last draw, or take one extra random draw when requested.
+        Try up to twenty draws to avoid excluded positions. If all attempts fail,
+        return one extra unrestricted random draw.
         Selection is best-effort: exhausted retries may return an excluded point.
         Return the pool element unchanged; callers decide whether to copy it.
         This does not register pending work or alter the model or iteration count.
         :param candidate_points: (array-like or None, default None) Nonempty pool of candidate rows; None uses gp_evaluation_points.
         :param excluded_points: (array-like or None, default None) Positions to avoid, supplied as rows; None excludes no points.
-        :param max_attempts: (int, default 10) Maximum number of attempts to find a nonexcluded candidate; must be at least one.
-        :param resample_on_exhaustion: (bool, default False) Take an extra unrestricted draw after all attempts fail.
-                                       Otherwise return the last attempted candidate.
 
         :return: (array-like) Selected pool element, which may be excluded if retries are exhausted.
         """
-        if max_attempts < 1:
-            raise ValueError('Initial sampling requires at least one attempt.')
         if candidate_points is None:
             candidate_points = self.gp_evaluation_points
         if excluded_points is not None:
             excluded_points = np.asarray(excluded_points)
-        for _ in range(max_attempts):
+        for _ in range(20):
             point = candidate_points[np.random.randint(len(candidate_points))]
             if (excluded_points is None or excluded_points.size == 0
                     or not np.any(np.all(excluded_points == point, axis=1))):
                 return point
-        if resample_on_exhaustion:
-            point = candidate_points[np.random.randint(len(candidate_points))]
-        return point
+        return candidate_points[np.random.randint(len(candidate_points))]
 
     def ask_points(self, n=1, bounds=None, start_index=None):
         """
@@ -1169,7 +1145,6 @@ class Gp:
             for _ in range(n):
                 point = self.gpcam_sample_initial_point(
                     candidate_points=pool, excluded_points=used_points,
-                    max_attempts=20, resample_on_exhaustion=True,
                 )
                 points.append(point)
                 used_points.append(point)
@@ -1414,19 +1389,6 @@ class Gp:
             max_iter=10000
         )
 
-    def gpcam_train_async(self):
-        """
-        Start asynchronous GP hyperparameter training with the configured bounds.
-
-        :return: (object) Asynchronous training object returned by gpCAM.
-        """
-        opt_obj = self.my_ae.train_async(
-            hyperparameter_bounds=self.hyper_bounds,
-            max_iter=10000
-        )
-        # self.my_ae.update_hyperparameters(opt_obj)
-        return opt_obj
-
     def gridsearch_nearest_indices(self, position, tolerance=0.1):
         """
         Return the nearest grid point's index tuple, or raise ValueError.
@@ -1593,20 +1555,17 @@ class Gp:
         self.plot_results()
         return
 
-    def gridsearch_iterate_over_all_indices(self, refinement=False):
+    def gridsearch_optimization_loop(self):
         """
         Schedule lowest-count grid cells until complete or execution is interrupted.
 
         Collect queued results before selecting one nonpending cell at a time.
         Wait when capacity is full or pending results prevent completion. Selection
         considers the whole grid; the persistent cursor breaks equal-count ties.
-        :param refinement: (bool, default False) Retained compatibility argument; unused. Missing
-                           values and miniter govern eligibility in every scheduling pass.
 
-        :return: (bool) True if a measurement dispatch was attempted, False otherwise; this does
-                 not by itself indicate completion.
+        :return: (bool) True only when no cell needs work, no pending/queued results remain,
+                 and execution has not been paused, cancelled, or aborted.
         """
-        worked = False
         while (not self.measurement_aborted and not self.task_dict['cancelled'] and
                not self.task_dict['paused']):
             if not self.measurement_results_queue.empty():
@@ -1618,7 +1577,6 @@ class Gp:
             suggestions = self.ask_points(n=1)
             if len(suggestions['x']):
                 self.work_on_iteration(suggestions['x'][0], suggestions['itlabels'][0])
-                worked = True
             elif suggestions['complete']:
                 break
             else:
@@ -1627,16 +1585,6 @@ class Gp:
                 time.sleep(5)
         if not self._in_flight:
             self.trials_in_flight_delete_file()
-        return worked
-
-    def gridsearch_optimization_loop(self):
-        """
-        Run grid scheduling until all cells satisfy miniter and pending work is collected.
-
-        :return: (bool) True only when no cell needs work, no pending/queued results remain,
-                 and execution has not been paused, cancelled, or aborted.
-        """
-        self.gridsearch_iterate_over_all_indices()
         return bool(
             not self.task_dict['paused'] and not self.task_dict['cancelled'] and
             not self.measurement_aborted and not self._in_flight and
