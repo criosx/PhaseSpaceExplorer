@@ -46,7 +46,7 @@ class RestartFixtures:
             gp.gpcam_add_pending_observations([[.5]])
             self.assertEqual(len(gp.my_ae.x_data), 3)
             self.assertEqual(gp.gpCAMstream['trial_id'].tolist(), ['real', 'other'])
-        gp.iterations_inprogress_save_to_file()
+        gp.trials_in_flight_save_to_file()
         return gp
 
     def restart(self, original, cls=Gp, keep_in_flight=True):

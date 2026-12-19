@@ -34,17 +34,21 @@ class TestRoadmapGridCursor(unittest.TestCase):
         service.plot_results = Mock()
         return service
 
-    def test_grid_traversal_wraps_and_all_pending_fallback_is_unchanged(self):
+    def test_grid_requests_stop_without_duplicate_fallback_when_all_cells_are_pending(self):
         service = self.make_service()
         service.gp_iteration = 99
         grid = list(itertools.product(*service.axes))
-        for cursor, expected in enumerate(grid + [grid[0]], start=1):
+        for cursor, expected in enumerate(grid, start=1):
             trial_id, parameters, _ = service.request_point()
             self.assertEqual((parameters['x'], parameters['y']), expected)
             self.assertEqual(service._grid_cursor, cursor)
             self.assertIn(trial_id, service._in_flight)
             self.assertEqual(service.gp_iteration, 99)
-        self.assertEqual(len(service._in_flight), len(grid) + 1)
+        with patch.object(service, 'trials_in_flight_save_to_file') as save:
+            self.assertIsNone(service.request_point())
+        self.assertEqual(len(service._in_flight), len(grid))
+        self.assertEqual(service._grid_cursor, len(grid))
+        save.assert_not_called()
 
     def test_skipping_pending_points_advances_cursor_once_per_request(self):
         service = self.make_service()
@@ -69,7 +73,7 @@ class TestRoadmapGridCursor(unittest.TestCase):
         service = self.make_service()
         service._grid_cursor = 3
         with patch.object(service, 'register_trial', side_effect=RuntimeError('registration failed')), \
-                patch.object(service, 'iterations_inprogress_save_to_file') as save:
+                patch.object(service, 'trials_in_flight_save_to_file') as save:
             with self.assertRaisesRegex(RuntimeError, 'registration failed'):
                 service.request_point()
         self.assertEqual(service._grid_cursor, 3)
@@ -110,7 +114,7 @@ class TestRoadmapGridCursor(unittest.TestCase):
         self.assertEqual(parameters, {'x': 0., 'y': .5})
         self.assertEqual(restored._grid_cursor, 1)
 
-    def test_restart_keeps_existing_behavior_of_revisiting_completed_cells(self):
+    def test_restart_skips_cells_that_already_satisfy_miniter(self):
         directory = self.directory()
         original = self.make_service(directory)
         trial_id, parameters, _ = original.request_point()
@@ -119,7 +123,8 @@ class TestRoadmapGridCursor(unittest.TestCase):
         restored = self.make_service(directory, restart=True)
         _, repeated, _ = restored.request_point()
 
-        self.assertEqual(repeated, parameters)
+        self.assertNotEqual(repeated, parameters)
+        self.assertEqual(repeated, {'x': 0., 'y': .5})
         self.assertEqual(restored._grid_cursor, 1)
 
 

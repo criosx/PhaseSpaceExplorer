@@ -123,7 +123,7 @@ class TestGridAggregationIntegration(unittest.TestCase):
                 gp = self.make_gp(directory, cls)
                 gp.results_io = Mock()
                 gp.plot_results = Mock()
-                gp.iterations_inprogress_save_to_file = Mock()
+                gp.trials_in_flight_save_to_file = Mock()
                 for n, value in enumerate((1., 1.2, 10., 1.1)):
                     with patch('builtins.print'), patch('pse.gp.logger.warning') as warning:
                         if cls is Gp:

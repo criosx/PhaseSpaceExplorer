@@ -34,7 +34,7 @@ class TestGpCAMDataset(unittest.TestCase):
         effects.attach_mock(gp.my_ae.tell, 'tell')
         effects.attach_mock(gp.my_ae.posterior_mean, 'mean')
         for name in ('gpcam_train', 'gpcam_prediction', 'gpcam_record_diagnostics',
-                     'plot_results', 'results_io', 'iterations_inprogress_save_to_file'):
+                     'plot_results', 'results_io', 'trials_in_flight_save_to_file'):
             mock = Mock()
             setattr(gp, name, mock)
             effects.attach_mock(mock, name)
@@ -197,7 +197,7 @@ class TestGpCAMDataset(unittest.TestCase):
         self.assertEqual([c[0] for c in effects.mock_calls], [
             'tell', 'mean', 'tell', 'mean', 'tell', 'gpcam_train',
             'gpcam_prediction', 'plot_results', 'results_io',
-            'iterations_inprogress_save_to_file'])
+            'trials_in_flight_save_to_file'])
         self.assertEqual(gp.task_dict['status'], 'running')
         self.assertEqual(gp.gp_iteration, 2)
         self.assertEqual(set(gp._in_flight), set(pending))
@@ -230,7 +230,7 @@ class TestGpCAMDataset(unittest.TestCase):
                 gp.gpcam_prediction.assert_not_called()
                 gp.gpcam_record_diagnostics.assert_not_called()
                 gp.results_io.assert_called_once_with()
-                gp.iterations_inprogress_save_to_file.assert_called_once_with()
+                gp.trials_in_flight_save_to_file.assert_called_once_with()
 
     def test_roadmap_empty_retrain_preserves_pending_trials_and_accepts_late_result(self):
         gp, _ = self.make_gp(broker_worker.PSEPointService)
@@ -250,7 +250,7 @@ class TestGpCAMDataset(unittest.TestCase):
         gp.gpcam_record_diagnostics.assert_not_called()
         gp.plot_results.assert_not_called()
         gp.results_io.assert_called_once_with()
-        gp.iterations_inprogress_save_to_file.assert_called_once_with()
+        gp.trials_in_flight_save_to_file.assert_called_once_with()
 
         gp.submit_result('a', 7., .03)
 
@@ -293,7 +293,7 @@ class TestGpCAMDataset(unittest.TestCase):
                 self.assertEqual(len(gp.gpCAMstream), 2)
                 gp.gpcam_record_diagnostics.assert_not_called()
                 gp.results_io.assert_called_once_with()
-                gp.iterations_inprogress_save_to_file.assert_called_once_with()
+                gp.trials_in_flight_save_to_file.assert_called_once_with()
 
     def test_roadmap_grid_retrain_remains_no_op(self):
         gp, effects = self.make_gp(broker_worker.PSEPointService, optimizer='grid')

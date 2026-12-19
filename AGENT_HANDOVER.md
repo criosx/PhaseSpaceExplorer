@@ -903,6 +903,249 @@ untouched. Other review simplifications remain unimplemented.
 - No implementation files were changed for this verification. Live RabbitMQ,
   Protocol Studio, and the archived legacy hardware implementation were not tested.
 
+## Latest implementation: core point suggestions (2026-12-18)
+
+- Added `Gp.ask_points(n=1, bounds=None, start_index=0)` for acquisition
+  suggestions and grid selection. Initial gpCAM sampling stays separate.
+  Suggestions do not register, dispatch, update counters, add placeholders,
+  train, or persist anything. The gpCAM branch delegates to the unchanged
+  `gpcam_ask_points()` helper, preserving its complete result and bounds rules.
+- Core acquisition now calls `ask_points()` while retaining the existing
+  ask-for-parallel-measurements, dispatch-first, add-placeholder, local-train
+  sequence before asking again. Initial sampling and its phase rules are unchanged.
+- Grid suggestions scan the existing NumPy iterator order for missing results
+  or counts below `miniter`, returning positions, indices, flattened storage
+  labels, next traversal offset, and exhaustion. Offsets belong to the caller;
+  there is no persistent cursor, wrapping, or pending-cell exclusion. The core
+  traversal requests one point at a time and keeps result collection, capacity,
+  pause/cancel/abort checks, and refinement/termination handling.
+- Added regression coverage for batched and exhausted grid selection, counts,
+  pending-cell eligibility, Fortran-order traversal, axis coordinates, storage
+  labels, caller-owned cursors, queue priority, capacity and interruption gates,
+  gpCAM return/bounds behavior, initial-sampling separation, acquisition ordering,
+  and passive requests continuing to use the old gpCAM helper.
+- Corrected test references left behind by the pre-existing rename from
+  `iterations_inprogress_save_to_file` to `trials_in_flight_save_to_file`.
+  No ROADMAP production Python/Markdown files were changed in this task (hashes
+  compared against task-start contents); existing uncommitted changes are retained.
+- Validation: 269 of 272 tests pass, including all eight new tests;
+  `git diff --check` is clean. The full suite exposes three pre-existing ROADMAP configure failures:
+  `_handle_configure()` at `pse/roadmap/broker_worker.py:939` still references
+  `service.iterations_inprogress_save_to_file`. This missing method prevents
+  service publication in factory, pending-restart, and restart-options tests.
+  Left production behavior unchanged per the user's request. No live broker or
+  hardware testing was performed.
+
+## Latest follow-up: ROADMAP configuration save reference (2026-12-18)
+
+- At the user's request, corrected `_handle_configure()` to offload
+  `service.trials_in_flight_save_to_file` instead of the removed
+  `iterations_inprogress_save_to_file`. The save still runs after initialization
+  and before publishing the service, using the same `asyncio.to_thread` call.
+  No other runtime behavior was changed.
+- Validation: all 272 tests pass, including the three previously failing
+  ROADMAP configuration/recovery tests. `git diff --check` is clean, and no
+  references to the removed save method remain in active `pse` or `tests` code.
+
+## Latest implementation: initial sampling in the GP suggestion helper (2026-12-18)
+
+- Moved initial-point selection from `gpcam_optimization_loop()` into
+  `gpcam_ask_points()`. Both loop phases now obtain suggestions through
+  `ask_points()`; collection, dispatch, counters, training, and placeholders
+  remain under the existing loop policies.
+- `gpcam_ask_points()` selects initial sampling once per call when
+  `gp_iteration < gpcam_init_dataset_size`. All requested points use that mode,
+  even if their count exceeds the remaining initial-sampling quota. The method
+  does not update counters or register trials. Initial results contain candidate
+  rows under `x`; acquisition still returns the full optimizer response.
+- Preserved the first discrete candidate at iteration zero and ten-attempt
+  best-effort random sampling from evaluation points. Exclusions include completed
+  and pending positions and earlier suggestions in the current batch. Initial
+  sampling ignores acquisition bounds. Both suggestion entry points validate n.
+- ROADMAP production code is unchanged in this follow-up. Its request path keeps
+  its own completed-count initial policy; shared acquisition calls still occur
+  after its real-observation threshold. Updated mocked acquisition fixtures to
+  carry a consistent scheduled-iteration count, and updated core API documentation.
+- Added five regressions for threshold-crossing batches, first discrete point
+  and within-batch exclusions, exhausted-pool retry limits, pending-count phase
+  selection, and direct helper batch validation. Existing loop tests now verify
+  delegation for initial sampling as well as the retained acquisition sequence.
+- Validation: all 277 tests pass; `git diff --check` is clean. No live broker or
+  physical hardware testing was performed.
+
+## Latest implementation: unified core GP scheduler (2026-12-18)
+
+- Replaced the separate initial, capacity-wait, acquisition, and paused-drain
+  loops with one result-first scheduler. It processes queued results before
+  transition training or new suggestions. Initial batches fill available
+  capacity, capped by the remaining total trial budget, and remain entirely
+  initial when crossing the initial quota. Acquisition requests one point per
+  dispatch and returns to collection after placeholder insertion/local training.
+- Added `_acquisition_ready` on the retained object, separate from `_initialized`.
+  Acquisition requires real observations; scheduled pending work alone is not
+  enough. Wait for outstanding initial results before training, prediction, or
+  acquisition. Empty data with no pending work and no remaining initial quota
+  raises a descriptive configuration error instead of using a data-free model.
+- The initial acquisition transition refreshes real model data, restores pending
+  placeholders exactly once, then globally trains and predicts. Readiness is set
+  only after success and retained across pause/resume. Complete runs do not train
+  merely because the scheduler is called again. Full model reconstruction,
+  dataset replacement, and data-free refreshes invalidate readiness. Ordinary
+  observation refreshes retain the training phase; the collector still owns its
+  deferred global/local training cadence and pending-placeholder restoration.
+- Pause drains outstanding results without dispatching or starting acquisition
+  transition training; cancellation or measurement failure exits scheduling.
+  Initial-phase paused results are collected without acquisition training.
+- Added ten scheduling regressions covering batch quota crossing, total budget,
+  queue ordering and training cadence, delayed real data despite spare capacity,
+  pending-placeholder restoration, retained resume state, interruption, invalid
+  empty startup, replacement/reconstruction invalidation, and failed transition
+  retry. Updated older tests for one-point acquisition requests and no training
+  on already-complete runs. Core API documentation/docstrings are current.
+- Validation: all 287 tests pass; `git diff --check` is clean. ROADMAP production
+  Python/Markdown files match their task-start hashes. No live broker or physical
+  hardware testing was performed; training/dispatch in scheduling regressions is
+  mocked while model-data updates use the installed GP implementation.
+
+## Latest implementation: GP suggestion-policy alignment, step 1 (2026-12-18)
+
+- At the user's request, `gpcam_ask_points()` and the core scheduler now choose
+  the initial phase using completed observation count, not `gp_iteration` or
+  pending trials. Initial batches remain entirely initial; freed capacity keeps
+  receiving initial samples until the real-observation quota is met. Scheduling
+  still respects parallel capacity and the remaining total trial budget.
+- Every initial suggestion, including the first discrete point, is random.
+  The pool is `gp_discrete_points` when present, otherwise evaluation points.
+  Exclude completed observations, pending positions, and earlier batch choices
+  for twenty attempts; if all fail, return one extra unrestricted draw. This
+  remains best-effort exclusion. Acquisition bounds and complete optimizer
+  responses, registration/counter ownership, and training cadence are unchanged.
+- Updated sampling and scheduler regressions for the new threshold, random
+  first point, exclusions, retry counts/fallback, and within-batch behavior.
+  Added tests distinguishing the extra fallback draw from the twentieth attempt
+  and preferring a discrete feasible pool over a different evaluation grid.
+  Updated README and method docstrings.
+- This step changes no ROADMAP production files or grid policies. Passive
+  initial selection still has its own pending-only exclusions; delegation to
+  the shared selector is step 3. Separately preserving original ROADMAP
+  candidates before replacing them with evaluated feasible points is deferred.
+- Future step 2 must implement the agreed grid policy: missing/below-miniter
+  eligibility, pending-cell exclusion, and no duplicate fallback. The user's
+  latest addition prioritizes the lowest completed `n_iter` across the eligible
+  grid; the persistent cursor breaks ties rather than hiding lower-count cells
+  behind a traversal boundary. Distinguish pending-only unavailability from
+  completed optimization. These grid changes are not part of step 1.
+- Validation: all 289 tests pass in the phasespace environment;
+  `git diff --check` is clean. ROADMAP production Python/Markdown files match
+  their task-start hashes. No live broker or hardware testing was performed.
+
+## Latest implementation: prioritized grid selection, step 2 (2026-12-18)
+
+- Grid `ask_points()` now ranks missing/below-miniter cells across the entire
+  grid by completed `n_iter`, excluding pending cells. Equal-count ties use
+  cyclic distance from a cursor in C-order flattened cell numbering. Priority
+  applies among currently available candidates; each batch returns a cell at
+  most once, without pending/duplicate fallback when fewer than n are available.
+  Pending positions use the shared nearest-cell tolerance for exclusion.
+- `start_index` now defaults to None, using `_grid_cursor`; an explicit
+  nonnegative integer overrides that call's tie origin. The cursor is independent
+  of `gp_iteration`, retained on pause/resume, and reset on construction/file
+  restart. Suggestions are read-only and return a proposed `next_index` equal to
+  cursor plus suggestion count. Core dispatch increments the retained cursor
+  once after successful worker start, not by distance to the selected label.
+  Failed registration/start leaves cursor progress unchanged; a save failure
+  after start does not roll back a worker-owned trial or its cursor progress.
+- Grid results retain x/indices/itlabels and expose `exhausted` (all currently
+  available cells selected), `blocked` (no available cell while trials remain),
+  and `complete` (no cell needs work and no trial remains pending). An empty or
+  exhausted suggestion batch is not sufficient evidence of completion.
+- Replaced redundant ordinary/refinement traversals with result-first scheduling
+  that waits for outstanding results, requests one point at a time, and retries
+  below-miniter cells after rejected readings. `refinement` remains an unused
+  compatibility argument. The inner method's boolean still reports attempted
+  dispatch, while the optimization loop explicitly checks counts/results,
+  pending/queued work, and interruption flags before returning completion.
+- Grid result collection now saves remaining pending trials, preventing already
+  collected grid work from being resurrected by a restart. Empty registries have
+  their snapshot removed when scheduling exits. Core API docs/docstrings updated.
+- Added twelve regressions for global count priority, cyclic ties, batch limits,
+  pending exclusion/matching, blocked versus complete states, missing results,
+  cursor commit/failure behavior, full-grid-before-repeat order, resume/restart,
+  delayed pending results even after counts suffice, and rejected-reading retry.
+  Updated prior selector/collector tests for the revised policies and snapshots.
+- Validation: all 301 tests pass; `git diff --check` is clean. ROADMAP production
+  Python/Markdown files match task-start hashes. Step 3 (passive-service selection
+  delegation) remains pending. No live broker or hardware testing was performed;
+  grid scheduling regressions use deterministic measurement callbacks and real
+  result aggregation/persistence.
+
+## Latest implementation: passive shared selection, step 3 (2026-12-18)
+
+- `PSEPointService.request_point()` now calls inherited `Gp.ask_points(n=1, ...)`
+  for both optimizers. The service lock still covers selection, passive phantom
+  insertion, registration, cursor increment, pending save, and context creation.
+  Parameter mapping, trial IDs/labels, save ordering, and successful broker payloads
+  are retained. Core owns cursor initialization; passive successful grid
+  registration still advances it once. Neither GP request counters nor training
+  are changed by this wrapper.
+- Passive GP suggestions now share random initial selection, completed-count
+  thresholds, completed/pending exclusions, twenty-attempt-plus-extra-draw
+  fallback, and feasible/discrete-pool precedence. Continuous acquisition retains
+  configured parameter bounds. Initial requests do not insert placeholders;
+  acquisition does, before registration and uncertainty calculation as before.
+  Result submission still owns the passive training policy; no core scheduler
+  or acquisition-readiness transition is invoked by requests.
+- Passive grid requests now share lowest-n_iter priority, cursor tie breaking,
+  pending exclusion, and miniter eligibility. Restart skips completed cells that
+  already satisfy the result/count rule rather than revisiting them automatically.
+  Completed or fully pending grids no longer produce fallback duplicate trials.
+- Added `PointUnavailableError(RuntimeError)` for empty grid selections. Its
+  `complete` flag distinguishes completed exploration from temporary pending-work
+  blocking. Both outcomes leave registration, cursor, and saved pending files
+  untouched. The broker handles them as normal informational log outcomes and
+  emits no point_suggested event. No new broker topic/completion acknowledgement
+  is introduced; clients cannot infer completion from silence. An unexpectedly
+  empty GP acquisition is reported as RuntimeError without creating a trial.
+- Updated core and ROADMAP documentation, including successful context fields,
+  no-suggestion behavior, and feasible_point_count remaining space cardinality
+  rather than a measurement budget. Retaining the original pre-filter ROADMAP
+  candidate set remains deferred.
+- Added ten regressions covering lock boundaries, concurrent distinct grid
+  reservations, count priority/pending exclusion, miniter completion, empty
+  selection state preservation, selection/save failure behavior, unexpected empty
+  GP output, acquisition placeholder/context ordering, and normal broker
+  unavailability handling. Updated prior tests for shared delegation and agreed
+  initial/grid policies.
+- Validation: all 311 tests pass; `git diff --check` is clean. No live RabbitMQ,
+  Protocol Studio, or hardware testing was performed. Concurrency tests use real
+  service locks and threads with mocked external transports.
+
+## Latest follow-up: normal None for unavailable passive suggestions (2026-12-18)
+
+- At the user's request, `PSEPointService.request_point()` now returns None for
+  any empty shared selection (completed/blocked grid or empty GP output). It
+  does not register, insert a placeholder, advance the cursor, or save in that
+  case. Successful tuple returns and locking/context/persistence are unchanged.
+  Removed the previous PointUnavailableError class and its broker exception path.
+- The broker explicitly checks for None before tuple unpacking, logs a normal
+  no-suggestion outcome, and emits no point_suggested event. It does not infer
+  completion from pending state, retry, shut down, or deregister the service.
+  Results remain acceptable; another request requires an explicit command.
+- Added an in-code TODO highlighting that None conflates completed exploration
+  with temporary pending-work blocking. A structured result and more robust
+  broker protocol are explicitly deferred. Documentation now states this
+  ambiguity and the absence of automatic retry/shutdown or new response topics.
+- Updated unavailable/empty-result tests to assert None and unchanged state,
+  plus broker tests for no failure logging, retry, event, deregistration, or
+  shutdown. Added a real-service broker regression: a blocked request returns
+  normally, a result is accepted without retry, and a later explicit request
+  succeeds with the same successful context fields.
+- The user canceled the proposed repeated-grid-suggestion flag. No
+  allow_grid_repeats flag or completed-cell repeat behavior is present; the
+  agreed miniter eligibility and pending-cell exclusion remain in force.
+- Validation: all 312 tests pass; `git diff --check` is clean. No live RabbitMQ,
+  Protocol Studio, or physical hardware testing was performed.
+
 ## Context to read next
 
 - [README.md](README.md): current core APIs, installation, persistence, and GUI.

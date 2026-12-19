@@ -49,7 +49,7 @@ class TestLoopControl(unittest.TestCase):
         gp.gpcam_add_pending_observations([[.5]])
         gp.my_ae.set_hyperparameters(np.array([2., .4]))
         gp.results_io()
-        gp.iterations_inprogress_save_to_file()
+        gp.trials_in_flight_save_to_file()
         before = {file.name: file.read_bytes() for file in (Path(gp.spath) / 'results').iterdir()}
         model, queue, registry = gp.my_ae, gp.measurement_results_queue, gp._in_flight
         client = server.app.test_client()

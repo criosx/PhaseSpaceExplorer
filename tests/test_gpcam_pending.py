@@ -26,7 +26,7 @@ class TestGpCAMPending(unittest.TestCase):
         gp.my_ae = Mock()
         gp.gpcam_train = Mock()
         gp.results_io = Mock()
-        gp.iterations_inprogress_save_to_file = Mock()
+        gp.trials_in_flight_save_to_file = Mock()
         return gp
 
     def test_single_position_and_scalar_mean_are_normalized_for_tell(self):
@@ -45,7 +45,7 @@ class TestGpCAMPending(unittest.TestCase):
         self.assertEqual(gp.gp_iteration, 0)
         gp.gpcam_train.assert_not_called()
         gp.results_io.assert_not_called()
-        gp.iterations_inprogress_save_to_file.assert_not_called()
+        gp.trials_in_flight_save_to_file.assert_not_called()
 
     def test_batch_means_are_computed_once_before_appending(self):
         gp = self.make_gp()

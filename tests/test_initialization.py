@@ -39,7 +39,7 @@ class TestInitialization(unittest.TestCase):
         original.gpcam_replace_dataset([SEED])
         original.results_io()
         original.register_trial([.5], trial_id='pending')
-        original.iterations_inprogress_save_to_file()
+        original.trials_in_flight_save_to_file()
         snapshot = Path(directory) / 'results' / 'current_iterations.pkl'
         before = snapshot.read_bytes()
 
@@ -76,7 +76,7 @@ class TestInitialization(unittest.TestCase):
                     original.gridsearch_record_observation((0,), 3., .1)
                 original.results_io()
                 original.register_trial([.5], trial_id='pending', itlabel=4)
-                original.iterations_inprogress_save_to_file()
+                original.trials_in_flight_save_to_file()
                 original.task_dict.update(paused=True, progress='50%')
                 queued_result = {'marker': 'only in the original queue'}
                 original.measurement_results_queue.put(queued_result)
@@ -147,7 +147,8 @@ class TestInitialization(unittest.TestCase):
 
         self.assertIs(gp.my_ae, model)
         np.testing.assert_array_equal(model.get_hyperparameters(), [2., .4])
-        gp.gpcam_train.assert_called_once_with(method='global')
+        gp.gpcam_train.assert_not_called()
+        gp.gpcam_prediction.assert_not_called()
 
     def test_run_orders_hardware_then_model_then_loop_then_shutdown(self):
         gp = self.create()

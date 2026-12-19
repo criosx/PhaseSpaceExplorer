@@ -92,11 +92,50 @@ position agrees; conflicting or completed IDs are rejected. Repeated result
 delivery does not record a measurement twice. Full-dataset replacement preserves
 the supplied IDs and requires a distinct nonempty `trial_id` for every record.
 
-Grid traversal uses its own `_grid_cursor`, advancing once per registered grid
-suggestion. It skips pending positions, wraps around, and retains the existing
-fallback when every point is pending. The cursor is not persisted: it starts at
-zero after restart and may revisit completed cells. gpCAM suggestions do not
-read or increment the active core loop's `gp_iteration` counter.
+### Shared point selection
+
+`PSEPointService.request_point()` calls inherited `Gp.ask_points(n=1, ...)` while
+holding its service lock. Selection, placeholder insertion, trial registration,
+cursor advancement, pending-file persistence, and suggestion context remain
+serialized. Successful calls return `(trial_id, parameters, pse_context)`;
+the broker still echoes caller context and includes the acquisition name, real
+training-set size, and optional uncertainty in the same response fields.
+
+GP initial sampling is chosen by completed observation count. Every initial
+point is random, using `gp_discrete_points` when present (including evaluated
+feasible candidates), otherwise evaluation points. Draws avoid completed and
+pending positions for twenty attempts, followed by one unrestricted fallback
+draw on exhaustion; exclusion remains best-effort. Pending counts and
+`gp_iteration` do not end the initial phase. Acquisition keeps configured
+parameter bounds for continuous suggestions and inserts its usual placeholder.
+Requests do not train; result submission retains the passive training policy.
+
+Grid requests select missing/below-`miniter` cells by lowest completed `n_iter`,
+excluding pending cells. The shared `_grid_cursor` breaks ties by cyclic distance
+in C-order cell numbering; it advances once after successful registration, even
+when selection skipped cells. Selection failures do not advance it. The cursor
+is retained on pause/resume and reset to zero on file restart; it is not persisted.
+Cells already satisfying the result/count rule are skipped after restart.
+No request falls back to a pending cell or revisits a completed cell just to
+produce a suggestion. GP requests do not change either cursor or `gp_iteration`.
+
+If selection returns no point, `request_point()` returns `None` rather than
+raising an exception. This covers both completed grid exploration and temporary
+blocking by pending trials, and also an empty GP selection. It leaves registration,
+placeholders, cursor, and pending files unchanged. `None` intentionally does not
+communicate which condition occurred; an in-code TODO defers a structured outcome
+and a more robust broker protocol to future work.
+
+The broker logs `None` as a normal outcome without a failure traceback and
+publishes no `pse.point_suggested`. It does not automatically retry, inspect pending
+tasks to infer completion, shut down, or deregister the service. Pending results
+can still be submitted; freeing a point does not trigger another suggestion until
+the caller sends an explicit request. No new broker completion/unavailability event is introduced;
+broker clients must not assume every request produces a point, or interpret
+absence of a response as an explicit completion acknowledgement. An explicit
+completion acknowledgement would require a separate protocol extension.
+`feasible_point_count` remains candidate-space cardinality, not the number of
+measurements needed for `miniter` or after rejected readings.
 
 ### HTTP and pause/resume
 

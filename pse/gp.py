@@ -288,6 +288,7 @@ class Gp:
         self.gpcam_init_dataset_size = gpcam_init_dataset_size
         self.gpcam_step = gpcam_step
         self.gp_iteration = 0
+        self._grid_cursor = 0
         # global flag for an occurring measurement failure
         self.measurement_aborted = False
         self.keep_plots = keep_plots
@@ -309,6 +310,7 @@ class Gp:
 
         self.my_ae = None
         self._initialized = False
+        self._acquisition_ready = False
         self._hardware_prepared = False
 
         # directory for storing results
@@ -422,7 +424,7 @@ class Gp:
         self.prediction_var_gpcam = np.zeros(self.steplist)
         self.mutual_information_gpcam = None
         if restore_pending:
-            self.iterations_inprogress_load_from_file()
+            self.trials_in_flight_load_from_file()
 
     def initialize(self):
         """
@@ -457,7 +459,7 @@ class Gp:
         :return: no return value
         """
         if self._reset_pending_snapshot:
-            self.iterations_inprogress_save_to_file()
+            self.trials_in_flight_save_to_file()
             self._reset_pending_snapshot = False
 
     def prepare_start_hardware(self):
@@ -533,6 +535,8 @@ class Gp:
         Stream-only refreshes preserve current hyperparameters. An empty stream
         clears real and temporary optimizer data without passing empties to tell().
         Full initialization creates a fresh optimizer with the default settings.
+        New or data-free models invalidate core acquisition-training readiness;
+        ordinary result refreshes retain their phase and let the collector retrain.
         :param just_gpcamstream: (bool, default False) Refresh data using current hyperparameters when True.
                                  False creates a fresh optimizer and computes initial hyperparameters and bounds.
 
@@ -544,6 +548,10 @@ class Gp:
             x = np.stack(x)
         y = self.gpCAMstream['value'].to_numpy()
         v = self.gpCAMstream['variance'].to_numpy()
+        # Ordinary result refreshes retain the training phase: their collector
+        # owns retraining. A new or data-free model must enter acquisition anew.
+        if not just_gpcamstream or len(x) == 0:
+            self._acquisition_ready = False
 
         # inherit previous or compute new hyperparameters
         if just_gpcamstream:
@@ -600,6 +608,135 @@ class Gp:
             self.gp_iteration = 0
 
         return
+
+    # ---------------------------------------------------------------------------------
+    # trial management
+    # ---------------------------------------------------------------------------------
+
+    def complete_trial(self, trial_id):
+        """
+        Retire one pending trial; return its record, or None for an unknown ID.
+        :param trial_id: (string) Identity of the pending trial to retire.
+
+        :return: (PendingTrial or None) Retired record, or None if the identity is not pending.
+        """
+        trial = self._in_flight.pop(trial_id, None)
+        if trial is not None:
+            self._finished_trial_ids.add(trial_id)
+        return trial
+
+    def register_trial(self, position, itlabel=None, trial_id=None):
+        """
+        Register requested work to self._in_flight, or idempotently restore its existing ID.
+
+        Callers provide synchronization, as for other model operations. Positions
+        are copied so later hardware updates cannot alter the requested point.
+        :param position: (array-like) One finite coordinate per optimized parameter; stored as an immutable copy.
+        :param itlabel: (any, default None) Optional storage or iteration label for the requested measurement.
+        :param trial_id: (string or None, default None) Nonempty trial identity to restore, or None to generate a UUID.
+                         Matching pending registrations are idempotent; conflicting or completed identities raise ValueError.
+
+        :return: (string) Identity of the registered or restored trial.
+        """
+        trial_id = str(uuid4()) if trial_id is None else trial_id
+        if not isinstance(trial_id, str) or not trial_id:
+            raise ValueError('Trial ID must be a nonempty string.')
+        position = np.array(position, dtype=float, copy=True)
+        if position.shape != (len(self.exp_par),) or not np.isfinite(position).all():
+            raise ValueError('Trial position must contain one finite coordinate per parameter.')
+        if trial_id in self._finished_trial_ids:
+            raise ValueError('Cannot register a finished trial ID: ' + trial_id)
+        if self.optimizer == 'gpcam' and trial_id in self.gpCAMstream['trial_id'].values:
+            raise ValueError('Cannot register an observed trial ID: ' + trial_id)
+
+        existing = self._in_flight.get(trial_id)
+        if existing is not None:
+            if not np.array_equal(existing.position, position) or (itlabel is not None and existing.itlabel != itlabel):
+                raise ValueError('Trial ID is already registered with different metadata: ' + trial_id)
+            return trial_id
+        position.setflags(write=False)
+        self._in_flight[trial_id] = PendingTrial(position, itlabel)
+        return trial_id
+
+    def trials_in_flight_delete_file(self):
+        """
+        Deletes any existing current iterations file in the results directory of the active project.
+
+        :return: no return value
+        """
+        if os.path.exists(path.join(self.spath, 'results', 'current_iterations.pkl')):
+            os.remove(path.join(self.spath, 'results', 'current_iterations.pkl'))
+
+    def trials_in_flight_load_from_file(self):
+        """
+        Merge saved pending registrations without changing the saved file.
+
+        Completed GP IDs can remain in a snapshot if results were saved before
+        the pending file; skip them. Invalid snapshots fail startup rather than
+        being overwritten. Callers synchronize access when loading a live object.
+
+        :return: (int) Number of new pending registrations restored; zero for a missing or empty snapshot.
+        """
+        filename = path.join(self.spath, 'results', 'current_iterations.pkl')
+        try:
+            with open(filename, 'rb') as file:
+                saved = pickle.load(file)
+        except FileNotFoundError:
+            return 0
+        if not isinstance(saved, pd.DataFrame):
+            raise ValueError('Pending-trial snapshot must be a DataFrame.')
+        if saved.empty:
+            return 0
+        names = self.exp_par['name'].to_list()
+        if not set(names + ['trial_id']).issubset(saved.columns):
+            raise ValueError('Pending-trial snapshot is missing parameter columns or trial_id.')
+        completed_ids = set(self._finished_trial_ids)
+        if self.optimizer == 'gpcam':
+            completed_ids.update(self.gpCAMstream['trial_id'])
+        original = self._in_flight
+        self._in_flight = dict(original)
+        try:
+            for _, row in saved.iterrows():
+                trial_id = row['trial_id']
+                if not isinstance(trial_id, str) or not trial_id:
+                    raise ValueError('Saved trial ID must be a nonempty string.')
+                if trial_id in completed_ids:
+                    logger.warning('Skipping saved pending trial %s: already finished.', trial_id)
+                    continue
+                label = row.get('storage label', None)
+                if isinstance(label, (float, np.floating)) and np.isnan(label):
+                    label = None
+                self.register_trial(row[names].to_numpy(dtype=float),
+                                    itlabel=label, trial_id=trial_id)
+        except Exception:
+            self._in_flight = original
+            raise
+        return len(self._in_flight) - len(original)
+
+    def trials_in_flight_save_to_file(self):
+        """
+        Atomically save requested positions, trial IDs, and labels for pending work.
+        Failed serialization or replacement leaves the previous snapshot intact.
+
+        :return: no return value
+        """
+        rows = []
+        names = self.exp_par['name'].to_list()
+        for trial_id, trial in self._in_flight.items():
+            row = {name: float(trial.position[i]) for i, name in enumerate(names)}
+            row.update({'trial_id': trial_id, 'storage label': trial.itlabel})
+            rows.append(row)
+        output_df = pd.DataFrame(rows, columns=names + ['trial_id', 'storage label'])
+        temporary = None
+        try:
+            with NamedTemporaryFile(dir=path.join(self.spath, 'results'), prefix='.current_iterations-',
+                                    suffix='.tmp', delete=False) as file:
+                temporary = file.name
+                pickle.dump(output_df, file)
+            os.replace(temporary, path.join(self.spath, 'results', 'current_iterations.pkl'))
+        finally:
+            if temporary is not None and path.exists(temporary):
+                os.remove(temporary)
 
     # ---------------------------------------------------------------------------------
     # core optimization routines
@@ -707,50 +844,6 @@ class Gp:
         # ndarray inputs, so predictions do not keep using an obsolete grid.
         self._set_discrete_evaluation_points(unpack(packed))
 
-    def register_trial(self, position, itlabel=None, trial_id=None):
-        """
-        Register requested work to self._in_flight, or idempotently restore its existing ID.
-
-        Callers provide synchronization, as for other model operations. Positions
-        are copied so later hardware updates cannot alter the requested point.
-        :param position: (array-like) One finite coordinate per optimized parameter; stored as an immutable copy.
-        :param itlabel: (any, default None) Optional storage or iteration label for the requested measurement.
-        :param trial_id: (string or None, default None) Nonempty trial identity to restore, or None to generate a UUID.
-                         Matching pending registrations are idempotent; conflicting or completed identities raise ValueError.
-
-        :return: (string) Identity of the registered or restored trial.
-        """
-        trial_id = str(uuid4()) if trial_id is None else trial_id
-        if not isinstance(trial_id, str) or not trial_id:
-            raise ValueError('Trial ID must be a nonempty string.')
-        position = np.array(position, dtype=float, copy=True)
-        if position.shape != (len(self.exp_par),) or not np.isfinite(position).all():
-            raise ValueError('Trial position must contain one finite coordinate per parameter.')
-        if trial_id in self._finished_trial_ids:
-            raise ValueError('Cannot register a finished trial ID: ' + trial_id)
-        if self.optimizer == 'gpcam' and trial_id in self.gpCAMstream['trial_id'].values:
-            raise ValueError('Cannot register an observed trial ID: ' + trial_id)
-
-        existing = self._in_flight.get(trial_id)
-        if existing is not None:
-            if not np.array_equal(existing.position, position) or (itlabel is not None and existing.itlabel != itlabel):
-                raise ValueError('Trial ID is already registered with different metadata: ' + trial_id)
-            return trial_id
-        position.setflags(write=False)
-        self._in_flight[trial_id] = PendingTrial(position, itlabel)
-        return trial_id
-
-    def complete_trial(self, trial_id):
-        """
-        Retire one pending trial; return its record, or None for an unknown ID.
-        :param trial_id: (string) Identity of the pending trial to retire.
-
-        :return: (PendingTrial or None) Retired record, or None if the identity is not pending.
-        """
-        trial = self._in_flight.pop(trial_id, None)
-        if trial is not None:
-            self._finished_trial_ids.add(trial_id)
-        return trial
 
     def gpcam_record_observation(self, result):
         """
@@ -787,11 +880,13 @@ class Gp:
         An empty replacement creates a data-free optimizer, preserving current
         hyperparameters, and resets the stream and iteration count. Pending
         trials remain the caller's responsibility.
+        Replacement invalidates core acquisition-training readiness.
         :param data_points: (iterable of dict) Replacement records with distinct nonempty "trial_id", a "parameters"
                             mapping, "value", and optional "variance". An empty iterable clears the real dataset.
 
         :return: no return value
         """
+        self._acquisition_ready = False
         self.gpCAMstream = self.gpCAMstream.iloc[0:0].copy()
         trial_ids = set()
         for dp in data_points:
@@ -937,7 +1032,7 @@ class Gp:
             self.gpcam_refresh_outputs()
 
         self.results_io()
-        self.iterations_inprogress_save_to_file()
+        self.trials_in_flight_save_to_file()
         return
 
     def gpcam_sample_initial_point(self, candidate_points=None, excluded_points=None,
@@ -974,21 +1069,112 @@ class Gp:
             point = candidate_points[np.random.randint(len(candidate_points))]
         return point
 
+    def ask_points(self, n=1, bounds=None, start_index=None):
+        """
+        Suggest initial/acquisition GP points or lowest-count nonpending grid cells.
+
+        GP sampling mode is selected once per call. Suggestions do not register,
+        dispatch, advance counters/cursors, change the model, train, or save.
+        Grid eligibility is a missing result or count below miniter. Rank eligible
+        nonpending cells by completed n_iter, then cyclic distance from the cursor
+        in C-order flattened cell numbering. Select each cell at most once per
+        batch; return fewer than n rather than repeat or fall back to pending work.
+        The persistent cursor counts successful dispatches and resets on file
+        restart; pause/resume retains it. Callers commit cursor progress only after
+        registration/dispatch succeeds, not when requesting suggestions.
+        :param n: (int, default 1) Positive number of suggestions requested; grid mode may return fewer.
+        :param bounds: (array-like or None, default None) Continuous GP acquisition bounds, overridden
+                       by discrete candidates. Ignored for initial GP sampling and grid mode.
+        :param start_index: (int or None, default None) Nonnegative grid tie-breaking cursor override.
+                            None uses _grid_cursor; the origin is cursor modulo results.size.
+                            Ignored in gpCAM mode.
+
+        :return: (dict) GP positions under "x" with acquisition metadata when available; grid results
+                 contain "x" (N x D), "indices", flattened "itlabels", proposed "next_index"
+                 (cursor + N), "exhausted" (all available cells selected), "blocked" (no available
+                 cells but trials remain pending), and "complete" (no cells need work and no trials remain).
+        """
+        if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 1:
+            raise ValueError('n must be a positive integer.')
+        if self.optimizer == 'gpcam':
+            return self.gpcam_ask_points(n=n, bounds=bounds)
+        if self.optimizer != 'grid':
+            raise ValueError('Unsupported optimizer: ' + str(self.optimizer))
+        cursor = self._grid_cursor if start_index is None else start_index
+        if (isinstance(cursor, (bool, np.bool_)) or
+                not isinstance(cursor, (int, np.integer)) or cursor < 0):
+            raise ValueError('start_index must be a nonnegative integer or None.')
+
+        needs_work = np.isnan(self.results) | (self.n_iter < self.miniter)
+        eligible = np.flatnonzero(needs_work)
+        pending = set()
+        for trial in self._in_flight.values():
+            try:
+                index = self.gridsearch_nearest_indices(trial.position)
+            except ValueError:
+                # An off-grid pending trial cannot reserve an unrelated cell;
+                # it still prevents completion until its result is handled.
+                continue
+            pending.add(np.ravel_multi_index(index, self.steplist))
+        available = np.asarray([label for label in eligible if label not in pending], dtype=np.intp)
+        if len(available):
+            distances = (available - int(cursor) % self.results.size) % self.results.size
+            order = np.lexsort((distances, self.n_iter.ravel()[available]))
+            labels = available[order[:n]].tolist()
+        else:
+            labels = []
+        indices = [tuple(np.unravel_index(label, self.steplist)) for label in labels]
+        positions = [[axis[index[d]] for d, axis in enumerate(self.axes)] for index in indices]
+        return {
+            'x': np.asarray(positions, dtype=float).reshape(-1, len(self.axes)),
+            'indices': indices,
+            'itlabels': labels,
+            'next_index': int(cursor) + len(labels),
+            'exhausted': len(labels) == len(available),
+            'blocked': not len(available) and bool(self._in_flight),
+            'complete': not len(eligible) and not self._in_flight,
+        }
+
     def gpcam_ask_points(self, n=1, bounds=None):
         """
-        Ask gpCAM using discrete candidates or supplied continuous bounds.
+        Suggest initial samples or ask gpCAM, selecting one mode for the whole batch.
 
-        Default continuous bounds are the axis endpoints. Explicit discrete
+        When the completed observation count is below gpcam_init_dataset_size at entry, return all
+        n points from initial sampling, even when the batch crosses that threshold.
+        Every initial point is drawn randomly from gp_discrete_points when supplied,
+        otherwise gp_evaluation_points. Draws avoid completed, pending, and earlier
+        batch points for twenty attempts, then take one unrestricted draw on
+        exhaustion. Avoidance is best-effort. Initial sampling ignores continuous
+        bounds. No counters or pending/model state change.
+        Otherwise, default continuous bounds are the axis endpoints. Explicit discrete
         candidates take precedence and retain their list representation, which
         gpCAM distinguishes from an ndarray of continuous bounds. Return the
         full ask result; callers own selection, dispatch, pending observations,
         training, and iteration bookkeeping.
-        :param n: (int, default 1) Number of suggestions requested from gpCAM.
+        :param n: (int, default 1) Positive number of initial samples or acquisition suggestions requested.
         :param bounds: (array-like or None, default None) D x 2 continuous bounds. None uses axis endpoints.
                        Configured discrete candidates take precedence over continuous bounds.
 
-        :return: (dict) Full gpCAM ask result, including suggested positions under "x" and acquisition information.
+        :return: (dict) Initial candidate rows under "x", or the full gpCAM ask result including
+                 suggested positions under "x" and acquisition information.
         """
+        if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 1:
+            raise ValueError('n must be a positive integer.')
+        if len(self.gpCAMstream) < self.gpcam_init_dataset_size:
+            used_points = [trial.position for trial in self._in_flight.values()]
+            used_points.extend(self.gpCAMstream['position'].to_list())
+            pool = (self.gp_discrete_points if self.gp_discrete_points is not None
+                    else self.gp_evaluation_points)
+            points = []
+            for _ in range(n):
+                point = self.gpcam_sample_initial_point(
+                    candidate_points=pool, excluded_points=used_points,
+                    max_attempts=20, resample_on_exhaustion=True,
+                )
+                points.append(point)
+                used_points.append(point)
+            return {'x': points}
+
         if self.gp_discrete_points is not None:
             input_set = self.gp_discrete_points
         elif bounds is not None:
@@ -1005,110 +1191,90 @@ class Gp:
 
     def gpcam_optimization_loop(self):
         """
-        Run initial sampling and acquisition-driven optimization after explicit initialization.
+        Schedule initial batches and sequential acquisition with result-first processing.
 
-        :return: (bool) True if the observation count reaches gpcam_iterations, False otherwise.
+        Drain queued results before training or dispatch. Initial batches fill
+        available capacity, capped by the remaining total trial budget; a batch
+        stays entirely initial even when it crosses the initial-sampling quota.
+        Only completed observations count toward that quota; pending trials do not
+        trigger acquisition. Acquisition waits for real observations, then globally trains and predicts
+        once. Retain this readiness across pause/resume; model reconstruction and
+        dataset replacement invalidate it. Each acquisition dispatch asks for one
+        point, inserts its placeholder, and trains locally before collecting again.
+        Result collection retains its deferred global/local training policy.
+        Pause drains outstanding results without dispatch or initial transition
+        training; cancellation or measurement failure exits immediately.
+
+        :return: (bool) True if completed observations reach gpcam_iterations, False otherwise.
         """
         if not self._initialized:
             raise RuntimeError('Call initialize() before gpcam_optimization_loop().')
 
-        # save and evaluate initial data set if it has been freshly calculate
-        print('Checking if sufficient initial measurements.')
-        while (self.gp_iteration < self.gpcam_init_dataset_size and not self.task_dict['cancelled'] and
-               not self.task_dict['paused']):
+        while not self.task_dict['cancelled'] and not self.measurement_aborted:
             if not self.measurement_results_queue.empty():
-                self.gpcam_collect_measurement(gpcam_initialized=False)
-            elif len(self._in_flight) < self.parallel_measurements:
-                print(f'Preparing initial measurement #{self.gp_iteration}.')
-                if self.gp_iteration == 0 and self.gp_discrete_points is not None:
-                    next_point = self.gp_discrete_points[0]
-                else:
-                    # Get in-progress measurement points and stream points
-                    meas_points = np.stack(
-                        [trial.position for trial in self._in_flight.values()]) if self._in_flight else None
-                    stream_array = self.gpCAMstream['position'].to_numpy()
-                    stream_points = np.stack(stream_array) if stream_array.shape[0] > 0 else None
-                    if meas_points is not None and stream_points is not None:
-                        used_points = np.vstack((meas_points, stream_points))
-                    else:
-                        used_points = meas_points if meas_points is not None else stream_points
-                    next_point = self.gpcam_sample_initial_point(excluded_points=used_points)
+                self.gpcam_collect_measurement(gpcam_initialized=self._acquisition_ready)
+                continue
 
-                self.work_on_iteration(next_point, self.gp_iteration)
+            if self.task_dict['paused']:
+                if not self._in_flight:
+                    break
+                time.sleep(5)
+                continue
+
+            if len(self.gpCAMstream) >= self.gpcam_iterations:
+                break
+
+            initial_sampling = len(self.gpCAMstream) < self.gpcam_init_dataset_size
+            if not initial_sampling and not self._acquisition_ready:
+                # Also guard zero-initial-sample configurations: never train,
+                # predict, or ask a data-free GP.
+                if not len(self.gpCAMstream):
+                    if not self._in_flight:
+                        raise RuntimeError(
+                            'Acquisition requires a real observation or a pending initial trial. '
+                            'Use a positive gpcam_init_dataset_size for an empty dataset.'
+                        )
+                    time.sleep(5)
+                    continue
+                # Replace temporary data before restoring pending points exactly
+                # once, including after restart with existing placeholders.
+                self.gpcam_init_ae(just_gpcamstream=True)
+                self.gp_iteration += len(self._in_flight)
+                if self._in_flight:
+                    self.gpcam_add_pending_observations(
+                        [trial.position for trial in self._in_flight.values()])
+                self.gpcam_train(method='global')
+                self.gpcam_prediction()
+                self.skipped_global_training = False
+                self._acquisition_ready = True
+                # A result may have arrived during training.
+                continue
+
+            capacity = self.parallel_measurements - len(self._in_flight)
+            remaining = self.gpcam_iterations - self.gp_iteration
+            if capacity <= 0 or remaining <= 0:
+                time.sleep(5)
+                continue
+
+            count = min(capacity, remaining) if initial_sampling else 1
+            suggestions = self.ask_points(n=count)
+            points = suggestions['x'] if initial_sampling else suggestions['x'][:1]
+            for point in points:
+                if (self.task_dict['cancelled'] or self.task_dict['paused'] or
+                        self.measurement_aborted):
+                    break
+                self.work_on_iteration(point, self.gp_iteration)
                 self.gp_iteration += 1
-            else:
-                # nothing to do
-                time.sleep(5)
-
-        # wait for at least one measurement to finished if currently all parallel capacity in use
-        printed = False
-        while (len(self._in_flight) == self.parallel_measurements and
-               not self.task_dict['cancelled'] and not self.task_dict['paused']):
-            if not printed:
-                print('Waiting for at least one measurement to finish.')
-                printed = True
-            if not self.measurement_results_queue.empty():
-                self.gpcam_collect_measurement(gpcam_initialized=False)
-            else:
-                time.sleep(5)
-
-        print("Continue to gpCAM measurements...")
-        self.gpcam_train(method='global')
-        self.gpcam_prediction()
-        # self.gpcam_plot()
-
-        while (len(self.gpCAMstream['position'].to_numpy()) < self.gpcam_iterations
-               and not self.task_dict["cancelled"] and not self.task_dict["paused"]):
-            # print('gpCAM main loop with abortion signal {}'.format(self.task_dict.get("cancelled", False)))
-            # print("length of the dataset: ", len(self.my_ae.x_data))
-
-            # first collect any finished measurements as they update the model
-            if not self.measurement_results_queue.empty():
-                self.gpcam_collect_measurement(gpcam_initialized=True)
-            # can we start another measurement?
-            elif (self.gp_iteration < self.gpcam_iterations and
-                  len(self._in_flight) < self.parallel_measurements):
-                # update hyperparameters
-                print('Hyperparameters:')
-                print(self.my_ae.get_hyperparameters())
-                n = self.parallel_measurements - len(self._in_flight)
-                n_max = self.parallel_measurements
-
-                submit_counter = 0
-                for i in range(n_max):
-                    next_points = self.gpcam_ask_points(n=n_max)
-
-                    self.work_on_iteration(next_points['x'][0], self.gp_iteration)
-                    self.gp_iteration += 1
-                    submit_counter += 1
-                    # immediately block this point by updating the gp with the theoretical result
-                    # will be later replaced
-                    next_point = np.array(next_points['x'][0])
-                    self.gpcam_add_pending_observations(next_point.reshape(1, -1))
+                if self.measurement_aborted:
+                    break
+                if not initial_sampling:
+                    self.gpcam_add_pending_observations(np.asarray(point).reshape(1, -1))
                     self.gpcam_train(method='local')
-                    if submit_counter == n:
-                        break
-            else:
-                # nothing to do
-                time.sleep(5)
-
-        printed = False
-        while self._in_flight and not self.task_dict["cancelled"] and self.task_dict["paused"]:
-            if not printed:
-                print('Paused. Waiting for remaining measurements to finish. Stop PSE to abort.')
-                printed = True
-            if not self.measurement_results_queue.empty():
-                self.gpcam_collect_measurement(gpcam_initialized=True)
-            else:
-                print('Still waiting for remaining measurements to finish.')
-                print(self._in_flight)
-                time.sleep(60)
 
         if not self._in_flight:
-            # delete iterations in progress log file
-            self.iterations_inprogress_delete_file()
+            self.trials_in_flight_delete_file()
 
-        return len(self.gpCAMstream['position'].to_numpy()) >= self.gpcam_iterations
+        return len(self.gpCAMstream) >= self.gpcam_iterations
 
 
     def gpcam_prediction(self, max_samplesize=500):
@@ -1393,7 +1559,8 @@ class Gp:
         Process a supplied result using core grid bookkeeping and outputs.
 
         Updates the nearest cell, completes matching pending work, updates
-        progress, saves, and plots without reading a queue. Errors propagate.
+        progress, saves observations and remaining pending trials, and plots
+        without reading a queue. Errors propagate.
         Requires a registered trial_id; unknown/finished IDs are ignored.
         :param result: (dict) Completed measurement with a registered "trial_id", "position", scalar "value",
                        and scalar "variance".
@@ -1416,157 +1583,67 @@ class Gp:
         self.gridsearch_record_observation(indices, y, v)
 
         self.complete_trial(trial_id)
-        # The result may arrive during the next traversal, before itindex
-        # exists there, or belong to a different concurrently measured cell.
+        # Progress belongs to the completed cell, which may differ from the
+        # latest selection when several measurements are outstanding.
         progress = float(np.ravel_multi_index(tuple(indices), self.steplist)) / float(np.prod(self.steplist))
         self.task_dict['progress'] = '{:.2f}%'.format(progress * 100)
 
         self.results_io()
+        self.trials_in_flight_save_to_file()
         self.plot_results()
         return
 
     def gridsearch_iterate_over_all_indices(self, refinement=False):
         """
-        Traverse the grid, collecting queued results and dispatching cells needing observations.
-        :param refinement: (bool, default False) Refinement-phase flag supplied by the grid loop; currently unused.
-                           Both phases use missing values and miniter to determine which cells need measurements.
+        Schedule lowest-count grid cells until complete or execution is interrupted.
 
-        :return: (bool) True if at least one cell required measurement during this traversal, False otherwise.
+        Collect queued results before selecting one nonpending cell at a time.
+        Wait when capacity is full or pending results prevent completion. Selection
+        considers the whole grid; the persistent cursor breaks equal-count ties.
+        :param refinement: (bool, default False) Retained compatibility argument; unused. Missing
+                           values and miniter govern eligibility in every scheduling pass.
+
+        :return: (bool) True if a measurement dispatch was attempted, False otherwise; this does
+                 not by itself indicate completion.
         """
-        bWorkedOnIndex = False
-        # the complicated iteration syntax is due the unknown dimensionality of the results space / arrays
-        it = np.nditer(self.results, flags=['multi_index'])
-
-        while (not it.finished and not self.measurement_aborted and not self.task_dict['cancelled'] and
+        worked = False
+        while (not self.measurement_aborted and not self.task_dict['cancelled'] and
                not self.task_dict['paused']):
-            # first collect any finished measurements
             if not self.measurement_results_queue.empty():
                 self.gridsearch_collect_measurement()
-            elif len(self._in_flight) < self.parallel_measurements:
-                itindex = it.multi_index
-                print('index : {}'.format(itindex))
-                # run iteration if it is first time or the value in results is nan
-                invalid_result = np.isnan(self.results[itindex])
-                insufficient_iterations = self.n_iter[itindex] < self.miniter
-                print('Result present: {}, Insufficient iterations: {}'.format(not invalid_result,
-                                                                               insufficient_iterations))
-                # Do we need to work on this particular index?
-                if invalid_result or insufficient_iterations:
-                    bWorkedOnIndex = True
-                    position = [self.axes[n][itindex[n]] for n in range(len(self.axes))]
-                    itlabel = np.ravel_multi_index(itindex, self.steplist)
-                    self.work_on_iteration(position, itlabel)
-                it.iternext()
-            else:
-                if not self._in_flight:
-                    # delete iterations in progress log file
-                    self.iterations_inprogress_delete_file()
+                continue
+            if len(self._in_flight) >= self.parallel_measurements:
                 time.sleep(5)
-
-        return bWorkedOnIndex
+                continue
+            suggestions = self.ask_points(n=1)
+            if len(suggestions['x']):
+                self.work_on_iteration(suggestions['x'][0], suggestions['itlabels'][0])
+                worked = True
+            elif suggestions['complete']:
+                break
+            else:
+                # An empty selection is not proof of completion:
+                # outstanding readings may leave cells below miniter or be rejected.
+                time.sleep(5)
+        if not self._in_flight:
+            self.trials_in_flight_delete_file()
+        return worked
 
     def gridsearch_optimization_loop(self):
-        # Grid search
-        # every index has at least one result before re-analyzing any data point (refinement)
         """
-        Run grid traversals until both phases finish or execution is interrupted.
+        Run grid scheduling until all cells satisfy miniter and pending work is collected.
 
-        :return: (bool) True after both grid traversal phases finish, False if paused, cancelled, or aborted.
+        :return: (bool) True only when no cell needs work, no pending/queued results remain,
+                 and execution has not been paused, cancelled, or aborted.
         """
-        bRefinement = False
-        opt_finished = False
-        while (True and not self.task_dict['paused'] and not self.task_dict['cancelled'] and
-               not self.measurement_aborted):
-            bWorkedOnAnyIndex = self.gridsearch_iterate_over_all_indices(bRefinement)
-            if not bWorkedOnAnyIndex:
-                if not bRefinement:
-                    # all indices have the minimum number of iterations -> start refinement
-                    bRefinement = True
-                else:
-                    # done with refinement
-                    opt_finished = True
-                    break
-        return opt_finished
+        self.gridsearch_iterate_over_all_indices()
+        return bool(
+            not self.task_dict['paused'] and not self.task_dict['cancelled'] and
+            not self.measurement_aborted and not self._in_flight and
+            self.measurement_results_queue.empty() and
+            not np.any(np.isnan(self.results) | (self.n_iter < self.miniter))
+        )
 
-    def iterations_inprogress_delete_file(self):
-        """
-        Deletes any existing current iterations file in the results directory of the active project.
-
-        :return: no return value
-        """
-        if os.path.exists(path.join(self.spath, 'results', 'current_iterations.pkl')):
-            os.remove(path.join(self.spath, 'results', 'current_iterations.pkl'))
-
-    def iterations_inprogress_load_from_file(self):
-        """
-        Merge saved pending registrations without changing the saved file.
-
-        Completed GP IDs can remain in a snapshot if results were saved before
-        the pending file; skip them. Invalid snapshots fail startup rather than
-        being overwritten. Callers synchronize access when loading a live object.
-
-        :return: (int) Number of new pending registrations restored; zero for a missing or empty snapshot.
-        """
-        filename = path.join(self.spath, 'results', 'current_iterations.pkl')
-        try:
-            with open(filename, 'rb') as file:
-                saved = pickle.load(file)
-        except FileNotFoundError:
-            return 0
-        if not isinstance(saved, pd.DataFrame):
-            raise ValueError('Pending-trial snapshot must be a DataFrame.')
-        if saved.empty:
-            return 0
-        names = self.exp_par['name'].to_list()
-        if not set(names + ['trial_id']).issubset(saved.columns):
-            raise ValueError('Pending-trial snapshot is missing parameter columns or trial_id.')
-        completed_ids = set(self._finished_trial_ids)
-        if self.optimizer == 'gpcam':
-            completed_ids.update(self.gpCAMstream['trial_id'])
-        original = self._in_flight
-        self._in_flight = dict(original)
-        try:
-            for _, row in saved.iterrows():
-                trial_id = row['trial_id']
-                if not isinstance(trial_id, str) or not trial_id:
-                    raise ValueError('Saved trial ID must be a nonempty string.')
-                if trial_id in completed_ids:
-                    logger.warning('Skipping saved pending trial %s: already finished.', trial_id)
-                    continue
-                label = row.get('storage label', None)
-                if isinstance(label, (float, np.floating)) and np.isnan(label):
-                    label = None
-                self.register_trial(row[names].to_numpy(dtype=float),
-                                    itlabel=label, trial_id=trial_id)
-        except Exception:
-            self._in_flight = original
-            raise
-        return len(self._in_flight) - len(original)
-
-    def iterations_inprogress_save_to_file(self):
-        """
-        Atomically save requested positions, trial IDs, and labels for pending work.
-        Failed serialization or replacement leaves the previous snapshot intact.
-
-        :return: no return value
-        """
-        rows = []
-        names = self.exp_par['name'].to_list()
-        for trial_id, trial in self._in_flight.items():
-            row = {name: float(trial.position[i]) for i, name in enumerate(names)}
-            row.update({'trial_id': trial_id, 'storage label': trial.itlabel})
-            rows.append(row)
-        output_df = pd.DataFrame(rows, columns=names + ['trial_id', 'storage label'])
-        temporary = None
-        try:
-            with NamedTemporaryFile(dir=path.join(self.spath, 'results'), prefix='.current_iterations-',
-                                    suffix='.tmp', delete=False) as file:
-                temporary = file.name
-                pickle.dump(output_df, file)
-            os.replace(temporary, path.join(self.spath, 'results', 'current_iterations.pkl'))
-        finally:
-            if temporary is not None and path.exists(temporary):
-                os.remove(temporary)
 
     def plot_array(self, arr_value, arr_variance=None, filename='plot', mark_maximum=False, valmin=None, valmax=None,
                    levels=20, niceticks=False, vallabel='z', support_points=None):
@@ -1853,6 +1930,8 @@ class Gp:
     def work_on_iteration(self, position, itlabel):
         """
         Dispatches one registered grid or gpCAM measurement in a worker thread.
+        A successful grid worker start advances the tie-breaking cursor once;
+        failed registration or worker start does not consume cursor progress.
         :param position: (array-like) Requested parameter values, one per optimized parameter.
         :param itlabel: (any) Storage or iteration label identifying the requested measurement.
 
@@ -1886,7 +1965,9 @@ class Gp:
                 # No worker owns this registration if construction/start failed.
                 self._in_flight.pop(trial_id, None)
                 raise
-            self.iterations_inprogress_save_to_file()
+            if self.optimizer == 'grid':
+                self._grid_cursor += 1
+            self.trials_in_flight_save_to_file()
         except RuntimeError as e:
             print('Measurement failed outside of GP {}'.format(e))
             self.task_dict['status'] = 'failure'

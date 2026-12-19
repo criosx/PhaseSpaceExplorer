@@ -25,7 +25,7 @@ class TestGridCollection(unittest.TestCase):
         gp = self.gp
         gp.task_dict.update(cancelled=False, paused=False)
         self.effects = Mock()
-        for name in ('results_io', 'plot_results', 'iterations_inprogress_save_to_file',
+        for name in ('results_io', 'plot_results', 'trials_in_flight_save_to_file',
                      'gpcam_train'):
             mock = Mock()
             setattr(gp, name, mock)
@@ -84,7 +84,7 @@ class TestGridCollection(unittest.TestCase):
             self.assertEqual([item.itlabel for item in gp._in_flight.values()], ['pending'])
             self.assertEqual(gp.task_dict['progress'], '66.67%')
         self.assertEqual(self.effects.mock_calls, [
-            call.results_io(), call.plot_results(), call.results_io(), call.plot_results()])
+            call.results_io(), call.trials_in_flight_save_to_file(), call.plot_results(), call.results_io(), call.trials_in_flight_save_to_file(), call.plot_results()])
 
     def test_direct_processing_propagates_lookup_failure_without_queue_or_save(self):
         gp = self.gp
@@ -130,7 +130,7 @@ class TestGridCollection(unittest.TestCase):
                 # Existing grid progress uses the completed cell's flat index,
                 # even when this is the only populated cell and more results wait.
                 self.assertEqual(gp.task_dict['progress'], '66.67%')
-                self.assertEqual(self.effects.mock_calls, [call.results_io(), call.plot_results()])
+                self.assertEqual(self.effects.mock_calls, [call.results_io(), call.trials_in_flight_save_to_file(), call.plot_results()])
 
     def test_repeated_measurement_is_weighted_and_increments_count_before_save(self):
         gp = self.gp
@@ -149,7 +149,7 @@ class TestGridCollection(unittest.TestCase):
 
         gp.gridsearch_collect_measurement()
 
-        self.assertEqual(self.effects.mock_calls, [call.results_io(), call.plot_results()])
+        self.assertEqual(self.effects.mock_calls, [call.results_io(), call.trials_in_flight_save_to_file(), call.plot_results()])
 
     def test_traversal_collects_delayed_result_before_visiting_first_index(self):
         gp = self.gp

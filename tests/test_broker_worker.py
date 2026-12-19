@@ -65,6 +65,7 @@ def make_service() -> PSEPointService:
     # This fixture represents a trained GP. Keep it past the random initial
     # sampling phase so ask()/phantom-tell tests exercise their intended path.
     service.gpcam_init_dataset_size = 2
+    service.gp_iteration = 2
     service.train_global_every = 10
     service.gpcam_iterations = 100
 
@@ -74,7 +75,7 @@ def make_service() -> PSEPointService:
     service.gpcam_prediction = MagicMock()
     service.plot_results = MagicMock()
     service.results_io = MagicMock()
-    service.iterations_inprogress_save_to_file = MagicMock()
+    service.trials_in_flight_save_to_file = MagicMock()
     service.gp_hardware_shutdown = MagicMock()
 
     # Mock GPOptimizer (my_ae)

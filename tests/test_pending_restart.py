@@ -36,7 +36,7 @@ class RestartFixtures:
                                           'value': 3., 'variance': .1}])
                 gp.results_io()
         gp.register_trial([.5], itlabel=4, trial_id='pending')
-        gp.iterations_inprogress_save_to_file()
+        gp.trials_in_flight_save_to_file()
         return gp
 
 
@@ -97,10 +97,10 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
                 gp = self.create(directory)
                 gp.results_io()
                 if empty:
-                    gp.iterations_inprogress_save_to_file()
+                    gp.trials_in_flight_save_to_file()
                 restored = self.create(directory, restart=True)
                 self.assertEqual(restored._in_flight, {})
-                self.assertEqual(restored.iterations_inprogress_load_from_file(), 0)
+                self.assertEqual(restored.trials_in_flight_load_from_file(), 0)
 
     def test_explicit_fresh_start_does_not_restore_old_pending_work(self):
         directory = self.directory()
@@ -122,7 +122,7 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
         gp = self.create(directory)
         gp.initialize()
         gp.register_trial([.5], trial_id='saved-pending')
-        gp.iterations_inprogress_save_to_file()
+        gp.trials_in_flight_save_to_file()
         snapshot = Path(directory) / 'results' / 'current_iterations.pkl'
         saved = snapshot.read_bytes()
         gp.complete_trial('saved-pending')
@@ -131,7 +131,7 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
         queue, model, control = gp.measurement_results_queue, gp.my_ae, gp.task_dict
         gp.task_dict['paused'] = True
 
-        with patch.object(gp, 'iterations_inprogress_load_from_file',
+        with patch.object(gp, 'trials_in_flight_load_from_file',
                           side_effect=AssertionError('resume must use live registrations')):
             gp.prepare_resume()
 
@@ -171,7 +171,7 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
         existing = gp.register_trial([1.])
 
         with self.assertRaises(ValueError):
-            gp.iterations_inprogress_load_from_file()
+            gp.trials_in_flight_load_from_file()
         self.assertEqual(set(gp._in_flight), {existing})
         with self.assertRaises(ValueError):
             self.create(directory, restart=True)
@@ -202,7 +202,7 @@ class TestBrokerPendingRestart(RestartFixtures, unittest.IsolatedAsyncioTestCase
         directory = self.directory()
         old = self.save_pending(directory)
         old.register_trial([1.], trial_id='second')
-        old.iterations_inprogress_save_to_file()
+        old.trials_in_flight_save_to_file()
         worker = broker.PSEBrokerWorker()
 
         async def ready(key, payload):

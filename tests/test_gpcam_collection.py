@@ -26,7 +26,7 @@ class TestGpCAMCollection(unittest.TestCase):
         gp.mutual_information_gpcam = .125
         self.effects = Mock()
         for name in ('gpcam_train', 'gpcam_prediction', 'plot_results',
-                     'results_io', 'iterations_inprogress_save_to_file'):
+                     'results_io', 'trials_in_flight_save_to_file'):
             mock = Mock()
             setattr(gp, name, mock)
             self.effects.attach_mock(mock, name)
@@ -85,7 +85,7 @@ class TestGpCAMCollection(unittest.TestCase):
         self.assertEqual(gp.gpCAMstream.iloc[-1]['hy0'], 1.)
         self.assertEqual(self.effects.mock_calls, [
             call.gpcam_train(method='local'), call.gpcam_prediction(),
-            call.plot_results(), call.results_io(), call.iterations_inprogress_save_to_file()])
+            call.plot_results(), call.results_io(), call.trials_in_flight_save_to_file()])
 
     def test_direct_processing_checks_deferral_after_bookkeeping_and_remembers_global_training(self):
         gp = self.gp
@@ -146,7 +146,7 @@ class TestGpCAMCollection(unittest.TestCase):
 
         pending.assert_not_called()
         self.assertEqual(self.effects.mock_calls, [
-            call.results_io(), call.iterations_inprogress_save_to_file()])
+            call.results_io(), call.trials_in_flight_save_to_file()])
 
     def test_direct_processing_propagates_model_failure_without_saving(self):
         gp = self.gp
@@ -183,7 +183,7 @@ class TestGpCAMCollection(unittest.TestCase):
         np.testing.assert_array_equal(args[2], [.01])
         self.assertEqual(kwargs, {'append': False})
         self.assertEqual(self.effects.mock_calls, [
-            call.results_io(), call.iterations_inprogress_save_to_file()])
+            call.results_io(), call.trials_in_flight_save_to_file()])
         gp.my_ae.posterior_mean.assert_not_called()
 
     def test_initialized_collection_restores_pending_points_before_local_training(self):
@@ -205,7 +205,7 @@ class TestGpCAMCollection(unittest.TestCase):
         self.assertEqual(self.effects.mock_calls, [
             call.gpcam_train(method='local'), call.gpcam_prediction(),
             call.plot_results(), call.results_io(),
-            call.iterations_inprogress_save_to_file()])
+            call.trials_in_flight_save_to_file()])
         row = gp.gpCAMstream.iloc[-1]
         self.assertEqual(row['hy0'], 1.)
         self.assertEqual(row['hy1'], 2.)
@@ -230,7 +230,7 @@ class TestGpCAMCollection(unittest.TestCase):
         self.assertEqual(gp.task_dict['progress'], '50.00%')
         gp.gpcam_train.assert_called_once_with(method='global')
         gp.results_io.assert_called_once_with()
-        gp.iterations_inprogress_save_to_file.assert_called_once_with()
+        gp.trials_in_flight_save_to_file.assert_called_once_with()
 
     def test_collection_restores_multiple_pending_points_as_one_batch(self):
         gp = self.gp
@@ -266,7 +266,7 @@ class TestGpCAMCollection(unittest.TestCase):
             {'x': [np.array([.5]), np.array([.25])]},
             {'x': [np.array([1.]), np.array([.75])]},
         ]
-        gp.iterations_inprogress_delete_file = Mock()
+        gp.trials_in_flight_delete_file = Mock()
         events = Mock()
         events.attach_mock(gp.my_ae.ask, 'ask')
         events.attach_mock(gp.my_ae.posterior_mean, 'mean')
@@ -285,19 +285,21 @@ class TestGpCAMCollection(unittest.TestCase):
 
         gp.gpcam_train.side_effect = train
 
-        with patch('pse.gp.GPOptimizer', return_value=gp.my_ae):
+        with patch('pse.gp.GPOptimizer', return_value=gp.my_ae), \
+                patch.object(gp, 'ask_points', wraps=gp.ask_points) as ask:
             gp.initialize()
             self.assertFalse(gp.gpcam_optimization_loop())
 
+        self.assertEqual(ask.call_args_list, [call(n=1), call(n=1)])
         self.assertEqual([c[0] for c in events.mock_calls], [
-            'tell', 'train', 'ask', 'dispatch', 'mean', 'tell', 'train',
+            'tell', 'tell', 'train', 'ask', 'dispatch', 'mean', 'tell', 'train',
             'ask', 'dispatch', 'mean', 'tell', 'train'])
         self.assertEqual(gp.gpcam_train.call_args_list, [
             call(method='global'), call(method='local'), call(method='local')])
         for item in gp.my_ae.ask.call_args_list:
-            self.assertEqual(item.kwargs['n'], 2)
+            self.assertEqual(item.kwargs['n'], 1)
             np.testing.assert_array_equal(item.kwargs['input_set'], [[0., 1.]])
-        for item, position in zip(gp.my_ae.tell.call_args_list[1:], [.5, 1.]):
+        for item, position in zip(gp.my_ae.tell.call_args_list[2:], [.5, 1.]):
             np.testing.assert_array_equal(item.args[0], [[position]])
             self.assertEqual(item.kwargs, {'append': True})
         self.assertEqual(len(gp.gpCAMstream), 1)

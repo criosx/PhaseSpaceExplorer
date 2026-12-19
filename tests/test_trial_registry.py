@@ -145,7 +145,7 @@ class TestTrialRegistry(unittest.TestCase):
 
     def test_thread_start_failure_rolls_back_registration(self):
         gp = self.make_gp()
-        gp.iterations_inprogress_save_to_file = Mock()
+        gp.trials_in_flight_save_to_file = Mock()
         with patch('pse.gp.Thread') as thread:
             thread.return_value.start.side_effect = RuntimeError('start failed')
             gp.work_on_iteration([.5], 1)
@@ -153,7 +153,7 @@ class TestTrialRegistry(unittest.TestCase):
         self.assertEqual(gp._finished_trial_ids, set())
         self.assertTrue(gp.measurement_aborted)
         self.assertEqual(gp.task_dict['status'], 'failure')
-        gp.iterations_inprogress_save_to_file.assert_not_called()
+        gp.trials_in_flight_save_to_file.assert_not_called()
 
     def test_canceled_dispatch_does_not_register_or_start_a_worker(self):
         gp = self.make_gp()
@@ -171,12 +171,12 @@ class TestTrialRegistry(unittest.TestCase):
         self.assertEqual(gp._in_flight, {})
 
     def test_parent_writes_pending_ids_positions_labels_and_stable_empty_schema(self):
-        self.assertNotIn('iterations_inprogress_save_to_file', broker.PSEPointService.__dict__)
+        self.assertNotIn('trials_in_flight_save_to_file', broker.PSEPointService.__dict__)
         for cls in (Gp, broker.PSEPointService):
             with self.subTest(cls=cls.__name__):
                 gp = self.make_gp(cls)
                 trial_id = gp.register_trial([.5], itlabel='label')
-                gp.iterations_inprogress_save_to_file()
+                gp.trials_in_flight_save_to_file()
                 filename = Path(gp.spath) / 'results' / 'current_iterations.pkl'
                 saved = pd.read_pickle(filename)
                 self.assertEqual(saved.columns.tolist(), ['x', 'trial_id', 'storage label'])
@@ -184,7 +184,7 @@ class TestTrialRegistry(unittest.TestCase):
                 self.assertEqual(saved.iloc[0]['storage label'], 'label')
                 self.assertEqual(saved.iloc[0]['x'], .5)
                 gp.complete_trial(trial_id)
-                gp.iterations_inprogress_save_to_file()
+                gp.trials_in_flight_save_to_file()
                 empty = pd.read_pickle(filename)
                 self.assertTrue(empty.empty)
                 self.assertEqual(empty.columns.tolist(), saved.columns.tolist())

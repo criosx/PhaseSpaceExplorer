@@ -30,7 +30,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
         gp.mutual_information_gpcam = .125
         effects = Mock()
         for name in ('gpcam_train', 'gpcam_prediction', 'plot_results',
-                     'results_io', 'iterations_inprogress_save_to_file'):
+                     'results_io', 'trials_in_flight_save_to_file'):
             mock = Mock()
             setattr(gp, name, mock)
             effects.attach_mock(mock, name)
@@ -125,7 +125,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
                         self.assertEqual(gp.skipped_global_training, stage == 'gpcam_train')
                         gp.gpcam_train.assert_called_once_with(method='global')
                         gp.results_io.assert_not_called()
-                        gp.iterations_inprogress_save_to_file.assert_not_called()
+                        gp.trials_in_flight_save_to_file.assert_not_called()
                     else:
                         with self.assertLogs(broker_worker.logger, level='ERROR'):
                             self.complete(gp)
@@ -133,7 +133,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
                         self.assertTrue(gp.skipped_global_training)
                         gp.gpcam_train.assert_called_once_with(method='local')
                         gp.results_io.assert_called_once_with()
-                        gp.iterations_inprogress_save_to_file.assert_called_once_with()
+                        gp.trials_in_flight_save_to_file.assert_called_once_with()
                         self.assertEqual(gp.task_dict['status'], 'running')
 
                     completed_stages = stages[:stages.index(stage) + 1]
@@ -170,7 +170,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
 
                 self.assertEqual([c[0] for c in effects.mock_calls], [
                     'gpcam_train', 'gpcam_prediction', 'diagnostics', 'plot_results',
-                    'results_io', 'iterations_inprogress_save_to_file'])
+                    'results_io', 'trials_in_flight_save_to_file'])
                 gp.gpcam_train.assert_called_once_with(method='local')
                 self.assertTrue(pd.isna(gp.gpCAMstream.iloc[0]['hy0']))
                 self.assertEqual(gp.task_dict['status'], 'running')
@@ -204,12 +204,12 @@ class TestGpCAMDiagnostics(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'diagnostics failed'):
                         self.complete(gp)
                     gp.results_io.assert_not_called()
-                    gp.iterations_inprogress_save_to_file.assert_not_called()
+                    gp.trials_in_flight_save_to_file.assert_not_called()
                 else:
                     with self.assertLogs(broker_worker.logger, level='ERROR'):
                         self.complete(gp)
                     gp.results_io.assert_called_once_with()
-                    gp.iterations_inprogress_save_to_file.assert_called_once_with()
+                    gp.trials_in_flight_save_to_file.assert_called_once_with()
                     self.assertEqual(gp.task_dict['status'], 'running')
                 gp.plot_results.assert_not_called()
                 self.assertEqual(len(gp.gpCAMstream), 2)

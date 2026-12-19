@@ -101,7 +101,7 @@ class TestGridMatchingIntegration(unittest.TestCase):
         )
         gp.results_io = Mock()
         gp.plot_results = Mock()
-        gp.iterations_inprogress_save_to_file = Mock()
+        gp.trials_in_flight_save_to_file = Mock()
         return gp
 
     def test_core_maps_measured_position_and_clears_requested_pending_position(self):

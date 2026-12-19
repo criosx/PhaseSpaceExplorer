@@ -191,6 +191,96 @@ subclass can select that GP class by overriding `pse_go()` and calling
 `start_gp_thread(data, gpobject=YourGpClass)`. These startup hooks no longer
 accept `from_pause`; resume and retained-object execution have separate endpoints.
 
+### Point suggestions
+
+`Gp.ask_points(n=1, bounds=None, start_index=None)` suggests points without
+registering trials, dispatching measurements, inserting placeholders, training,
+or saving. In gpCAM mode it delegates to `gpcam_ask_points()`, which selects
+initial sampling when `len(gpCAMstream) < gpcam_init_dataset_size` at call entry.
+All `n` points then use initial sampling, even if the batch crosses the threshold.
+Every initial point, including the first, is drawn randomly from
+`gp_discrete_points` when supplied, otherwise from `gp_evaluation_points`.
+Sampling avoids completed, pending, and earlier batch positions for up to twenty
+attempts, then takes one additional unrestricted draw on exhaustion. Avoidance
+is best-effort and can return duplicates when the pool is exhausted.
+Initial sampling returns candidate rows under `x` and ignores continuous bounds.
+Once the threshold is reached, it returns the complete acquisition result,
+including positions under `x`; discrete candidates override bounds, which
+otherwise default to axis endpoints. Suggestions do not advance `gp_iteration`;
+the caller still owns dispatch and counter updates.
+The core GP scheduler drains queued results before training or suggesting more
+work. Initial batches fill available capacity without exceeding the remaining
+total trial budget; a batch remains entirely initial when it crosses the initial
+quota. Pending trials and `gp_iteration` do not count toward the initial quota:
+newly available slots continue receiving initial samples until enough real
+observations have completed. Acquisition then restores pending
+placeholders, globally trains, and predicts once. An empty dataset with no
+pending trial and no initial-sampling quota fails with a configuration error.
+
+Acquisition readiness is retained across pause/resume and invalidated by model
+reconstruction or dataset replacement. Resume and already-completed runs do not
+trigger unconditional training. Each acquisition dispatch requests one point,
+adds its placeholder, and trains locally, then returns to result collection.
+Collected acquisition results retain the global-training interval and deferred
+global-training bookkeeping; intervening results use local training. Pausing
+drains outstanding results but does not start new work or initial transition
+training. Cancellation and measurement failure exit scheduling.
+
+In grid mode it returns up to `n` distinct cells whose result is missing or whose
+completed-observation count is below `miniter`, excluding pending cells. Pending
+positions reserve their nearest cell within the shared grid-matching tolerance.
+Candidates are ranked across the whole grid by lowest `n_iter` first. Among
+equal-count candidates, the cursor breaks ties by cyclic distance in C-order
+flattened cell numbering. Lower-count cells therefore take precedence regardless
+of which side of the cursor they occupy. Pending candidates are unavailable, so
+priority is applied among the remaining cells. No batch repeats a cell or falls
+back to pending work when too few candidates are available.
+
+The default cursor is the retained object's `_grid_cursor`, independent of
+`gp_iteration`. Successful core grid worker starts advance it once, even when
+selection skipped cells; failed registration or worker start does not advance
+it. Pause/resume retains it, while construction/file restart resets it to zero.
+An explicit nonnegative `start_index` overrides the tie origin for that call;
+the origin is the cursor modulo the number of cells. Suggestion calls do not
+advance the cursor themselves.
+
+Grid results contain `x`, `indices`, flattened `itlabels`, and `next_index`
+(the proposed cursor plus the number of suggestions). `exhausted` means the
+batch selected every currently available cell, including an empty batch when
+none are available. It does not imply optimization completion. `blocked` means
+no cell is available while trials remain pending. `complete` means no cell needs
+more observations and no trials remain pending.
+
+The core grid scheduler collects queued results before requesting one point at
+a time. It waits for pending results even when capacity remains, then rechecks
+eligibility; rejected readings and counts below `miniter` can require another
+measurement. Completion requires all cells to satisfy the result/count condition,
+no pending trials or queued results, and no pause, cancellation, or measurement
+failure. The former ordinary/refinement passes use the same eligibility rule and
+are now one scheduling process; the `refinement` argument remains for compatibility.
+Collected results also update the pending-trial snapshot so completed trials
+are not restored as outstanding work after restart.
+
+Passive ROADMAP `request_point()` now delegates GP and grid selection to
+`ask_points(n=1, ...)` under its existing service lock. It preserves registration,
+pending persistence, parameter mapping, and broker context. Initial GP sampling
+now also avoids completed observations. Passive acquisition keeps its configured
+continuous bounds, inserts its placeholder after selection, and leaves training
+to result submission. It does not run the core scheduler.
+
+When selection has no candidate, `request_point()` returns `None` without
+registering work, inserting a placeholder, advancing the cursor, or saving.
+This return is deliberately ambiguous: it does not distinguish completed grid
+exploration from temporary blocking by pending trials. An in-code TODO defers
+an explicit outcome and broker protocol to future work. The broker treats `None`
+as normal, logs it, and emits no `pse.point_suggested`. It does not automatically
+retry, inspect pending tasks to infer completion, stop, or deregister the service.
+Outstanding results remain acceptable; another suggestion requires an explicit
+request from the caller. Successful response payloads are unchanged. See the
+[ROADMAP protocol documentation](pse/roadmap/README.md) for client implications.
+The shared selector expects any evaluated feasible set in `gp_discrete_points`.
+Separately retaining ROADMAP's original pre-filter candidate set remains deferred.
+
 ### Discrete GP candidates
 
 Pass `gp_discrete_points` as a nonempty numeric array of shape `(V, D)`, where
