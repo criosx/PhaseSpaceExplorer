@@ -2,7 +2,7 @@ pandas
 streamlit
 matplotlib
 numpy
-gpcam
+gpcam>=8.7.0
 pillow
 plotly
 scikit-image

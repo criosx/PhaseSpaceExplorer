@@ -84,7 +84,7 @@ def make_service() -> PSEPointService:
     ae.posterior_mean.return_value = {"m(x)": np.array([0.5])}
     ae.posterior_covariance.return_value = {"v(x)": np.array([0.01])}
     ae.tell = MagicMock()
-    ae.get_hyperparameters.return_value = np.array([1.0, 0.1, 0.1])
+    ae.hyperparameters = np.array([1.0, 0.1, 0.1])
     service.my_ae = ae
     service.mutual_information_gpcam = 0.0
 

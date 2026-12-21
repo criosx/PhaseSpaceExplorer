@@ -588,7 +588,7 @@ class Gp:
             if self.my_ae.x_data is None:
                 hyperparameters = self.my_ae.init_hyperparameters
             else:
-                hyperparameters = self.my_ae.get_hyperparameters()
+                hyperparameters = self.my_ae.hyperparameters
             hyperpars = np.array(hyperparameters, copy=True)
         else:
             # Compute Input Ranges
@@ -620,8 +620,8 @@ class Gp:
             self.my_ae = GPOptimizer(
                 init_hyperparameters=hyperpars,
                 gp2Scale=False,
-                calc_inv=False,
-                ram_economy=False,
+                linalg_mode="Chol",
+                gradient_per_direction=False,
                 args=None
             )
 
@@ -1713,7 +1713,7 @@ class Gp:
         :return: no return value
         """
         self.gpcam_prediction()
-        hypars = self.my_ae.get_hyperparameters().tolist()
+        hypars = self.my_ae.hyperparameters.tolist()
         for i, val in enumerate(hypars):
             self.gpCAMstream.at[self.gpCAMstream.index[-1], f"hy{i}"] = val
         self.gpCAMstream.at[self.gpCAMstream.index[-1], 'mutual information'] = self.mutual_information_gpcam

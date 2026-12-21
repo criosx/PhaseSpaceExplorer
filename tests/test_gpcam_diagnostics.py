@@ -2,7 +2,7 @@
 
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import numpy as np
 import pandas as pd
@@ -26,7 +26,8 @@ class TestGpCAMDiagnostics(unittest.TestCase):
         )
         gp.task_dict.update(cancelled=False, paused=False, status='running')
         gp.my_ae = Mock()
-        gp.my_ae.get_hyperparameters.return_value = np.array([1., 2.])
+        diagnostics = PropertyMock(return_value=np.array([1., 2.]))
+        type(gp.my_ae).hyperparameters = diagnostics
         gp.mutual_information_gpcam = .125
         effects = Mock()
         for name in ('gpcam_train', 'gpcam_prediction', 'plot_results',
@@ -36,7 +37,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
             effects.attach_mock(mock, name)
         # Observe the diagnostic read itself, including the earlier model refresh
         # read when testing complete result processing.
-        effects.attach_mock(gp.my_ae.get_hyperparameters, 'diagnostics')
+        effects.attach_mock(diagnostics, 'diagnostics')
         quiet = patch('builtins.print')
         quiet.start()
         self.addCleanup(quiet.stop)
@@ -86,9 +87,9 @@ class TestGpCAMDiagnostics(unittest.TestCase):
         gp.my_ae.tell.assert_not_called()
 
     def test_empty_hyperparameters_still_record_mutual_information(self):
-        gp, _ = self.make_gp()
+        gp, effects = self.make_gp()
         gp.gpCAMstream.loc[0] = self.observation(0., 'first')
-        gp.my_ae.get_hyperparameters.return_value = np.array([])
+        effects.diagnostics.return_value = np.array([])
 
         gp.gpcam_refresh_outputs()
 
@@ -123,7 +124,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
                     if stage == 'diagnostics':
                         # The first read preserves hyperparameters during model
                         # refresh; the second records post-prediction diagnostics.
-                        gp.my_ae.get_hyperparameters.side_effect = [
+                        effects.diagnostics.side_effect = [
                             np.array([1., 2.]), RuntimeError(stage + ' failed')]
                     else:
                         getattr(effects, stage).side_effect = RuntimeError(stage + ' failed')
@@ -150,7 +151,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
                                      list(completed_stages))
                     for remaining in stages[stages.index(stage) + 1:]:
                         if remaining == 'diagnostics':
-                            gp.my_ae.get_hyperparameters.assert_called_once_with()
+                            effects.diagnostics.assert_called_once_with()
                         else:
                             getattr(effects, remaining).assert_not_called()
                     self.assertEqual(len(gp.gpCAMstream), 2)
@@ -162,7 +163,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
                 gp.gpCAMstream.loc[0] = self.observation(0., 'existing')
 
                 def train(method):
-                    gp.my_ae.get_hyperparameters.return_value = np.array([5., 6., 7.])
+                    effects.diagnostics.return_value = np.array([5., 6., 7.])
 
                 def predict():
                     gp.mutual_information_gpcam = .625
@@ -190,11 +191,11 @@ class TestGpCAMDiagnostics(unittest.TestCase):
     def test_both_callers_skip_diagnostics_during_initial_collection(self):
         for cls in (Gp, broker_worker.PSEPointService):
             with self.subTest(cls=cls.__name__):
-                gp, _ = self.make_gp(cls)
+                gp, effects = self.make_gp(cls)
 
                 self.complete(gp, initialized=False)
 
-                gp.my_ae.get_hyperparameters.assert_called_once_with()
+                effects.diagnostics.assert_called_once_with()
                 gp.gpcam_train.assert_not_called()
                 gp.gpcam_prediction.assert_not_called()
                 gp.plot_results.assert_not_called()
@@ -205,10 +206,10 @@ class TestGpCAMDiagnostics(unittest.TestCase):
     def test_both_save_diagnostics_failure_then_core_raises_and_roadmap_logs(self):
         for cls in (Gp, broker_worker.PSEPointService):
             with self.subTest(cls=cls.__name__):
-                gp, _ = self.make_gp(cls)
+                gp, effects = self.make_gp(cls)
                 gp.gpCAMstream.loc[0] = self.observation(0., 'existing')
                 # The refresh reads hyperparameters first; fail the later diagnostic read.
-                gp.my_ae.get_hyperparameters.side_effect = [
+                effects.diagnostics.side_effect = [
                     np.array([1., 2.]), RuntimeError('diagnostics failed')]
 
                 if cls is Gp:

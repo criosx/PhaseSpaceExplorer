@@ -30,6 +30,31 @@ def seed_measurements(gp):
 
 
 class TestDiscretePoints(unittest.TestCase):
+    def test_real_optimizer_trains_and_refreshes_diagnostics_before_acquisition(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gp = Gp(exp_par=PARAMETERS, storage_path=directory, restart=False,
+                    gp_discrete_points=POINTS, gpcam_init_dataset_size=3)
+            seed_measurements(gp)
+            gp.initialize()
+
+            gp.gpcam_train(method='local')
+            trained = gp.my_ae.hyperparameters.copy()
+            self.assertTrue(np.isfinite(trained).all())
+            self.assertTrue(np.all(trained >= gp.hyper_bounds[:, 0]))
+            self.assertTrue(np.all(trained <= gp.hyper_bounds[:, 1]))
+
+            gp.gpcam_init_ae(just_gpcamstream=True)
+            np.testing.assert_array_equal(gp.my_ae.hyperparameters, trained)
+            gp.gpcam_refresh_outputs()
+            np.testing.assert_allclose(
+                gp.gpCAMstream.iloc[-1][[f'hy{i}' for i in range(len(trained))]].to_numpy(dtype=float),
+                trained,
+            )
+            self.assertTrue(np.isfinite(gp.mutual_information_gpcam))
+            selected = gp.my_ae.ask(input_set=gp.gp_discrete_points,
+                                    acquisition_function=gp.acq_func)['x'][0]
+            self.assertTrue(np.any(np.all(POINTS == selected, axis=1)))
+
     def test_supported_inputs_predict_and_select_only_supplied_candidates(self):
         for kind in ('list', 'tuple', 'array', 'rows', 'file', 'path', 'default'):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:

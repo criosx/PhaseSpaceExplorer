@@ -146,7 +146,7 @@ class TestInitialization(unittest.TestCase):
             self.assertTrue(gp.gpcam_optimization_loop())
 
         self.assertIs(gp.my_ae, model)
-        np.testing.assert_array_equal(model.get_hyperparameters(), [2., .4])
+        np.testing.assert_array_equal(model.hyperparameters, [2., .4])
         gp.gpcam_train.assert_not_called()
         gp.gpcam_prediction.assert_not_called()
 

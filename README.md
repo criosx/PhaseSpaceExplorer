@@ -30,7 +30,7 @@ application or IDE:
 python -m pip install -e .
 ```
 
-This installs Flask, gpCAM, Matplotlib, NumPy, pandas, and SciPy. For the optional
+This installs Flask, gpCAM 8.7.0 or newer, Matplotlib, NumPy, pandas, and SciPy. For the optional
 ROADMAP broker integration:
 
 ```bash
