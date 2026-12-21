@@ -164,7 +164,8 @@ class TestFactoryResume(FactoryFixtures, unittest.TestCase):
             pending, queue, old_model = gp._in_flight[trial_id], gp.measurement_results_queue, gp.my_ae
             queue.put({'marker': 'retained'})
 
-            gp.gpcam_add_pending_observations([[.5]])
+            gp.gpcam_init_dataset_size = len(gp.gpCAMstream)
+            gp.gpcam_phantom_tell([[.5]])
             gp.task_dict['paused'] = True
             self.assertIsNone(gp.prepare_resume())
             model = gp.my_ae
@@ -197,7 +198,8 @@ class TestFactoryResume(FactoryFixtures, unittest.TestCase):
         service = broker.PSEPointService.create_initialized(**configuration)
         service.gpcam_replace_dataset([SEED])
         pending = service.register_trial([.5])
-        service.gpcam_add_pending_observations([[.5]])
+        service.gpcam_init_dataset_size = len(service.gpCAMstream)
+        service.gpcam_phantom_tell([[.5]])
         model = service.my_ae
         service.task_dict['paused'] = True
         with patch.object(service, 'initialize', side_effect=AssertionError('must retain model')):

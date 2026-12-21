@@ -189,6 +189,14 @@ class PendingTrial:
     itlabel: object = None
 
 
+@dataclass(frozen=True)
+class SubmissionIssue:
+    """A submission outcome code and optional original exception/traceback."""
+
+    code: str
+    error: Exception | None = None
+
+
 class Gp:
     @classmethod
     def create_initialized(cls, **kwargs):
@@ -221,7 +229,7 @@ class Gp:
         return instance
 
     # ---------------------------------------------------------------------------------
-    # initialization routines
+    # initialization and object update routines
     # ---------------------------------------------------------------------------------
 
     def __init__(self,
@@ -426,6 +434,45 @@ class Gp:
         if restore_pending:
             self.trials_in_flight_load_from_file()
 
+    def _set_discrete_evaluation_points(self, points):
+        """
+        Validate and store discrete candidates for prediction and acquisition.
+        :param points: (array-like) Nonempty finite numeric V x D candidate array with one column per
+                       optimized parameter. Invalid shapes or values raise ValueError.
+
+        :return: no return value
+        """
+        message = (
+            "gp_discrete_points must be a nonempty finite numeric array of shape "
+            f"(number of points, {len(self.exp_par)} optimized parameters)."
+        )
+        try:
+            points = np.array(points, dtype=float, copy=True)
+        except (TypeError, ValueError) as error:
+            raise ValueError(message) from error
+        if (points.ndim != 2 or points.shape[0] == 0
+                or points.shape[1] != len(self.exp_par) or not np.isfinite(points).all()):
+            raise ValueError(message)
+
+        # Prediction needs a V x D array for shape checks and indexed sampling.
+        # gpCAM ask() instead requires a list of 1-D arrays for discrete points;
+        # passing a ndarray there would mean continuous search bounds.
+        self.gp_evaluation_points = points
+        self.gp_discrete_points = [row for row in points]
+
+    def _finish_restart(self):
+        """
+        Persist a fresh pending snapshot after successful model preparation.
+        Dropped trials never enter the rebuilt model, so their temporary
+        observations cannot survive restart. Real observations remain unchanged.
+        Failed preparation leaves the previous pending snapshot untouched.
+
+        :return: no return value
+        """
+        if self._reset_pending_snapshot:
+            self.trials_in_flight_save_to_file()
+            self._reset_pending_snapshot = False
+
     def initialize(self):
         """
         Prepare model state after construction or file-based restart.
@@ -446,25 +493,10 @@ class Gp:
         if self.optimizer == 'gpcam':
             self.gpcam_init_ae()
             self.gp_iteration += len(self._in_flight)
-            if (self._in_flight and len(self.gpCAMstream) > 0
-                    and len(self.gpCAMstream) >= self.gpcam_init_dataset_size):
-                self.gpcam_add_pending_observations(
-                    [trial.position for trial in self._in_flight.values()])
+            self.gpcam_phantom_tell(
+                [trial.position for trial in self._in_flight.values()])
         self._finish_restart()
         self._initialized = True
-
-    def _finish_restart(self):
-        """
-        Persist a fresh pending snapshot after successful model preparation.
-        Dropped trials never enter the rebuilt model, so their temporary
-        observations cannot survive restart. Real observations remain unchanged.
-        Failed preparation leaves the previous pending snapshot untouched.
-
-        :return: no return value
-        """
-        if self._reset_pending_snapshot:
-            self.trials_in_flight_save_to_file()
-            self._reset_pending_snapshot = False
 
     def prepare_start(self):
         """
@@ -604,9 +636,90 @@ class Gp:
 
         return
 
+    def gpcam_observation_training_policy(self, acquisition_ready):
+        """
+        Select core training cadence and ownership of deferred global-training state.
+
+        This query does not train or modify state. First transitions, due intervals,
+        and remembered deferred work require global training; other updates use local.
+        :param acquisition_ready: (bool) Whether the model was ready before this update.
+
+        :return: (tuple[str, bool]) Training method and whether to manage skipped_global_training.
+        """
+        method = ('global' if not acquisition_ready or len(self.gpCAMstream) % self.train_global_every == 0
+                  or self.skipped_global_training else 'local')
+        return method, True
+
     # ---------------------------------------------------------------------------------
     # trial management
     # ---------------------------------------------------------------------------------
+
+    def ask_points(self, n=1, bounds=None, start_index=None):
+        """
+        Suggest initial/acquisition GP points or lowest-count nonpending grid cells.
+
+        GP sampling mode is selected once per call. Suggestions do not register,
+        dispatch, advance counters/cursors, or save. GP acquisition may prepare
+        an eligible model (restore pending placeholders, train, and predict).
+        Grid eligibility is a missing result or count below miniter. Rank eligible
+        nonpending cells by completed n_iter, then cyclic distance from the cursor
+        in C-order flattened cell numbering. Select each cell at most once per
+        batch; return fewer than n rather than repeat or fall back to pending work.
+        The persistent cursor counts successful dispatches and resets on file
+        restart; pause/resume retains it. Callers commit cursor progress only after
+        registration/dispatch succeeds, not when requesting suggestions. Off-grid
+        pending positions reserve no cell; malformed positions or axes raise.
+        :param n: (int, default 1) Positive number of suggestions requested; grid mode may return fewer.
+        :param bounds: (array-like or None, default None) Continuous GP acquisition bounds, overridden
+                       by discrete candidates. Ignored for initial GP sampling and grid mode.
+        :param start_index: (int or None, default None) Nonnegative grid tie-breaking cursor override.
+                            None uses _grid_cursor; the origin is cursor modulo results.size.
+                            Ignored in gpCAM mode.
+
+        :return: (dict) GP positions under "x" with acquisition metadata when available; grid results
+                 contain "x" (N x D), "indices", flattened "itlabels", proposed "next_index"
+                 (cursor + N), "exhausted" (all available cells selected), "blocked" (no available
+                 cells but trials remain pending), and "complete" (no cells need work and no trials remain).
+        """
+        if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 1:
+            raise ValueError('n must be a positive integer.')
+        if self.optimizer == 'gpcam':
+            return self.gpcam_ask_points(n=n, bounds=bounds)
+        if self.optimizer != 'grid':
+            raise ValueError('Unsupported optimizer: ' + str(self.optimizer))
+        cursor = self._grid_cursor if start_index is None else start_index
+        if (isinstance(cursor, (bool, np.bool_)) or
+                not isinstance(cursor, (int, np.integer)) or cursor < 0):
+            raise ValueError('start_index must be a nonnegative integer or None.')
+
+        needs_work = np.isnan(self.results) | (self.n_iter < self.miniter)
+        eligible = np.flatnonzero(needs_work)
+        pending = set()
+        for trial in self._in_flight.values():
+            index = self.gridsearch_nearest_indices(trial.position)
+            if index is None:
+                # An off-grid pending trial cannot reserve an unrelated cell;
+                # it still prevents completion until its result is handled.
+                continue
+            pending.add(np.ravel_multi_index(index, self.steplist))
+        available = np.asarray([label for label in eligible if label not in pending], dtype=np.intp)
+        if len(available):
+            distances = (available - int(cursor) % self.results.size) % self.results.size
+            order = np.lexsort((distances, self.n_iter.ravel()[available]))
+            labels = available[order[:n]].tolist()
+        else:
+            labels = []
+        indices = [tuple(np.unravel_index(label, self.steplist)) for label in labels]
+        positions = [[axis[index[d]] for d, axis in enumerate(self.axes)] for index in indices]
+        return {
+            'x': np.asarray(positions, dtype=float).reshape(-1, len(self.axes)),
+            'indices': indices,
+            'itlabels': labels,
+            'next_index': int(cursor) + len(labels),
+            'exhausted': len(labels) == len(available),
+            'blocked': not len(available) and bool(self._in_flight),
+            'complete': not len(eligible) and not self._in_flight,
+        }
 
     def complete_trial(self, trial_id):
         """
@@ -619,6 +732,163 @@ class Gp:
         if trial is not None:
             self._finished_trial_ids.add(trial_id)
         return trial
+
+    def cancel_trial(self, trial_id):
+        """
+        Retire a trial registration and remove its temporary model observation.
+
+        Cancelled trials do not consume the GP trial budget: scheduled work becomes
+        real observations plus remaining pending registrations. Restore remaining
+        phantoms only when the shared initial-data guard permits. Do not train,
+        predict outputs, persist, or stop measurement workers/hardware. Late results
+        for the retired identity are ignored. Callers own synchronization and saves.
+        Model errors propagate after retirement; cancellation is not rolled back.
+        :param trial_id: (str) Identity of the pending trial to cancel.
+
+        :return: (PendingTrial or None) Retired record, or None for an unknown/finished identity.
+        """
+        trial = self.complete_trial(trial_id)
+        if trial is None:
+            return None
+        if self.optimizer == 'gpcam':
+            try:
+                if self.my_ae is not None:
+                    self.gpcam_init_ae(just_gpcamstream=True)
+                    self.gpcam_phantom_tell(
+                        [pending.position for pending in self._in_flight.values()])
+            finally:
+                self.gp_iteration = len(self.gpCAMstream) + len(self._in_flight)
+        return trial
+
+    def notify_in_flight(self, trial_id, params):
+        """
+        Register or idempotently replay an externally pending trial by parameter name.
+
+        Refresh existing GP model data and restore eligible pending phantoms in a
+        batch, without training, prediction outputs, persistence, or starting workers.
+        GP scheduled work becomes completed observations plus pending registrations.
+        Grid results and cursor are unchanged. Callers own synchronization and saves.
+        Registration/model errors propagate; a model error does not undo registration.
+        :param trial_id: (str) Nonempty identity to register or replay; finished IDs are rejected.
+        :param params: (dict) Required optimized parameter names mapped to finite values.
+                       Matching replay retains the existing requested position and storage label.
+
+        :return: no return value
+        """
+        position = np.array([params[row.name] for row in self.exp_par.itertuples()])
+        self.register_trial(position, trial_id=trial_id)
+        if self.optimizer == 'gpcam':
+            try:
+                if self.my_ae is not None:
+                    self.gpcam_init_ae(just_gpcamstream=True)
+                    self.gpcam_phantom_tell(
+                        [pending.position for pending in self._in_flight.values()])
+            finally:
+                self.gp_iteration = len(self.gpCAMstream) + len(self._in_flight)
+
+    def submit_result(self, trial_id, value, variance=None, *, result=None, has_pending_results=None):
+        """
+        Accept one registered measurement and own its progress, model updates, and outputs.
+
+        Both paths record progress after numerical recording/retirement and share
+        ordered observation/pending saves. GP model/outputs follow progress before
+        saves; grid plotting follows saves. Core queue deferral can coalesce GP
+        updates and saves.
+        Retirement follows grid aggregation or GP recording, before downstream
+        training/outputs/saves. Conversion and recording failures do not retire trials.
+        Invalid grid positions return an issue without retirement, progress, saves,
+        or plotting; malformed positions/invalid grid configuration raise instead.
+        Rejected grid readings still retire trials.
+        GP recording can partially append before a model-data refresh fails;
+        recovery from that partial state is left to the caller.
+        GP submissions count completed observations plus pending trials and record
+        completed-observation progress before model updates or queue checks.
+        Lifecycle status is unchanged, including during training and on failures.
+        GP update failures return an issue after saving recorded data and pending
+        work. Numeric recording, progress, save, and grid plotting errors propagate.
+        A save failure chains an earlier GP update exception when present;
+        no outcome tuple is returned then. Callers choose whether to raise or log issues.
+        Unknown/finished IDs log one warning here and are ignored before conversion
+        or output side effects. Measurement stdout belongs to worker processors.
+        Callers own synchronization; no workers
+        are started here. Trial retirement and partial errors are not rolled back.
+        :param trial_id: (str) Identity of a registered pending measurement.
+        :param value: (float or array-like) Measured value. Grid submissions extract exactly one
+                      scalar in both policies; complete GP worker records retain their representation.
+        :param variance: (float or array-like or None, default None) Single variance; positional submissions use
+                         signal_estimate * 1e-6 when None.
+        :param result: (dict or None, default None) Complete core worker record, preserving measured
+                       position and metadata. None builds a record from the pending trial.
+        :param has_pending_results: (callable or None, default None) GP queue check after recording/bookkeeping,
+                                    evaluated only for acquisition-eligible data.
+                                    True defers updates and, if previously ready, saves; None disables deferral.
+
+        :return: (tuple[bool, SubmissionIssue or None]) Accepted/processed registration and optional
+                 issue: unknown_trial, invalid_grid_position, model_update_failed, or grid_reading_rejected.
+                 Unknown IDs/invalid grid positions return accepted=False; deferred/clean submissions
+                 return no issue. Acceptance does not mean model-update success.
+        """
+        trial = self._in_flight.get(trial_id)
+        if trial is None:
+            logger.warning('Ignoring result for unknown or finished trial %s.', trial_id)
+            return False, SubmissionIssue('unknown_trial')
+        issue = None
+        if result is not None and result['trial_id'] != trial_id:
+            raise ValueError('Result trial_id does not match the submitted identity.')
+        if result is None:
+            variance = float(np.asarray(variance).item()) if variance is not None else self.signal_estimate * 1e-6
+            result = {
+                'trial_id': trial_id, 'parameter names': self.exp_par['name'].to_list(),
+                'position': trial.position,
+                'value': float(np.asarray(value).item()) if self.optimizer == 'gpcam' else value,
+                'variance': variance, 'mutual information': None,
+                'itlabel': trial.itlabel if trial.itlabel is not None else (
+                    len(self.gpCAMstream) if self.optimizer == 'gpcam' else None),
+            }
+
+        if self.optimizer == 'grid':
+            position = result['position']
+            y, v = np.asarray(result['value']).item(), np.asarray(result['variance']).item()
+            indices = self.gridsearch_nearest_indices(position)
+            if indices is None:
+                return False, SubmissionIssue('invalid_grid_position')
+            if not self.gridsearch_record_observation(indices, y, v):
+                issue = SubmissionIssue('grid_reading_rejected')
+            self.complete_trial(trial_id)
+        elif self.optimizer == 'gpcam':
+            ready = self.gpcam_is_acquisition_ready()
+            self.gpcam_record_observation(result, defer_updates=True)
+            self.gp_iteration = len(self.gpCAMstream) + len(self._in_flight)
+        else:
+            raise NotImplementedError('Unknown optimization method')
+
+        self.record_progress()
+        if self.optimizer == 'gpcam':
+            queued = (self.gpcam_acquisition_eligible() and has_pending_results is not None
+                      and has_pending_results())
+            if queued:
+                if ready and len(self.gpCAMstream) % self.train_global_every == 0:
+                    self.skipped_global_training = True
+                if ready:
+                    return True, None
+            if not queued:
+                try:
+                    self.gpcam_update_acquisition_model(
+                        method=None, outputs=True, force=True, refresh_data=False)
+                except Exception as error:
+                    # Retain the update error so observations and pending trials
+                    # can still be saved below before the caller raises or logs it.
+                    issue = SubmissionIssue('model_update_failed', error)
+        try:
+            self.results_io()
+            self.trials_in_flight_save_to_file()
+        except Exception as error:
+            if issue is not None and issue.error is not None:
+                raise error from issue.error
+            raise
+        if self.optimizer == 'grid':
+            self.plot_results()
+        return True, issue
 
     def register_trial(self, position, itlabel=None, trial_id=None):
         """
@@ -734,35 +1004,9 @@ class Gp:
                 os.remove(temporary)
 
     # ---------------------------------------------------------------------------------
-    # core optimization routines
+    # Support for Gp-driven optimization loop (as opposed to externally
+    # driven Point Service
     # ---------------------------------------------------------------------------------
-
-    def _set_discrete_evaluation_points(self, points):
-        """
-        Validate and store discrete candidates for prediction and acquisition.
-        :param points: (array-like) Nonempty finite numeric V x D candidate array with one column per
-                       optimized parameter. Invalid shapes or values raise ValueError.
-
-        :return: no return value
-        """
-        message = (
-            "gp_discrete_points must be a nonempty finite numeric array of shape "
-            f"(number of points, {len(self.exp_par)} optimized parameters)."
-        )
-        try:
-            points = np.array(points, dtype=float, copy=True)
-        except (TypeError, ValueError) as error:
-            raise ValueError(message) from error
-        if (points.ndim != 2 or points.shape[0] == 0
-                or points.shape[1] != len(self.exp_par) or not np.isfinite(points).all()):
-            raise ValueError(message)
-
-        # Prediction needs a V x D array for shape checks and indexed sampling.
-        # gpCAM ask() instead requires a list of 1-D arrays for discrete points;
-        # passing a ndarray there would mean continuous search bounds.
-        self.gp_evaluation_points = points
-        self.gp_discrete_points = [row for row in points]
-
 
     def do_measurement(self, optpars, it_label, entry, q):
         """
@@ -825,344 +1069,15 @@ class Gp:
 
         return result, variance
 
-
-    def gpcam_load_discrete_evaluation_points(self, filename):
+    def gpcam_collect_measurement(self):
         """
-        Load packed JSON candidates and update both prediction and acquisition points.
-        :param filename: (string or PathLike) Packed JSON file containing a nonempty finite numeric V x D array.
+        Retrieve one result and process it with core queue deferral.
 
         :return: no return value
         """
-        with open(filename, 'r') as file:
-            packed = json.load(file)
-        # Loading after construction must update both views, just like list or
-        # ndarray inputs, so predictions do not keep using an obsolete grid.
-        self._set_discrete_evaluation_points(unpack(packed))
-
-
-    def gpcam_record_observation(self, result):
-        """
-        Append a real observation and replace the model's data from the stream.
-
-        Uses the existing observation-record format, including caller metadata.
-        The optimizer must already exist. Rebuilding removes temporary pending
-        observations and resets gp_iteration to the number of real observations.
-        Callers own pending-trial bookkeeping and restoration, training, and
-        persistence; callers sharing a model must also provide synchronization.
-        :param result: (dict) Completed stream record containing a distinct nonempty "trial_id", "position",
-                       "value", "variance", and any stream metadata supplied by the caller.
-
-        :return: no return value
-        """
-        if not isinstance(result['trial_id'], str) or not result['trial_id']:
-            raise ValueError('Observation trial ID must be a nonempty string.')
-        if result['trial_id'] in self.gpCAMstream['trial_id'].values:
-            raise ValueError('Observation trial ID is already recorded: ' + result['trial_id'])
-        self.gpCAMstream.loc[len(self.gpCAMstream)] = result
-        self.gpcam_init_ae(just_gpcamstream=True)
-
-    def gpcam_replace_dataset(self, data_points):
-        """
-        Replace real observations from parameter-name records and reload data.
-
-        Records contain ``trial_id``, ``parameters``, ``value``, and optional ``variance``.
-        Preserve the existing replacement defaults: absent parameters become
-        zero, and missing, None, or zero variance uses signal_estimate * 1e-6.
-        Existing stream columns are retained, with sequential iteration labels.
-        The optimizer must exist; callers own pending trials, training, status,
-        synchronization, and persistence. Errors propagate without rollback.
-
-        An empty replacement creates a data-free optimizer, preserving current
-        hyperparameters, and resets the stream and iteration count. Pending
-        trials remain the caller's responsibility.
-        Replacement invalidates core acquisition-training readiness.
-        :param data_points: (iterable of dict) Replacement records with distinct nonempty "trial_id", a "parameters"
-                            mapping, "value", and optional "variance". An empty iterable clears the real dataset.
-
-        :return: no return value
-        """
-        self._acquisition_ready = False
-        self.gpCAMstream = self.gpCAMstream.iloc[0:0].copy()
-        trial_ids = set()
-        for dp in data_points:
-            trial_id = dp['trial_id']
-            if not isinstance(trial_id, str) or not trial_id or trial_id in trial_ids:
-                raise ValueError('Replacement observations require distinct nonempty trial IDs.')
-            trial_ids.add(trial_id)
-            params = dp.get("parameters", {})
-            position = np.array(
-                [params.get(row.name, 0.0) for row in self.exp_par.itertuples()]
-            )
-            variance = float(dp.get("variance") or self.signal_estimate * 1e-6)
-            self.gpCAMstream.loc[len(self.gpCAMstream)] = {
-                "trial_id": trial_id,
-                "parameter names": self.exp_par["name"].to_list(),
-                "position": position,
-                "value": float(dp["value"]),
-                "variance": variance,
-                "mutual information": None,
-                "itlabel": len(self.gpCAMstream),
-            }
-
-        self.gpcam_init_ae(just_gpcamstream=True)
-
-    def gpcam_add_pending_observations(self, points):
-        """
-        Append temporary posterior-mean observations for supplied positions.
-
-        Accept a single position or a batch with one position per row. Means
-        are evaluated for the whole batch before appending it to the optimizer.
-        The optimizer must already have data. Callers own pending-point tracking,
-        synchronization, and training; the real observation stream is unchanged.
-        :param points: (array-like) Single position of length D or batch of shape V x D. Empty input is ignored.
-                       Placeholder variance is signal_estimate * 1e-7.
-
-        :return: no return value
-        """
-        points = np.atleast_2d(points)
-        if points.size == 0:
-            return
-        pred_mean = np.atleast_1d(self.my_ae.posterior_mean(points)["m(x)"])
-        pred_var = np.atleast_1d([self.signal_estimate * 1e-7] * points.shape[0])
-        self.my_ae.tell(points, pred_mean, pred_var, append=True)
-
-    def gpcam_refresh_outputs(self):
-        """
-        Predict, record diagnostics on the last observation, and plot.
-
-        Requires a model with data and a nonempty real observation stream.
-        Callers own training, status, synchronization, and persistence. Errors
-        propagate so each caller retains its existing failure policy.
-
-        :return: no return value
-        """
-        self.gpcam_prediction()
-        hypars = self.my_ae.get_hyperparameters().tolist()
-        for i, val in enumerate(hypars):
-            self.gpCAMstream.at[self.gpCAMstream.index[-1], f"hy{i}"] = val
-        self.gpCAMstream.at[self.gpCAMstream.index[-1], 'mutual information'] = self.mutual_information_gpcam
-        self.plot_results()
-
-    def gpcam_collect_measurement(self, gpcam_initialized=False):
-        """
-        Retrieve one queued result and process it with the core loop policy.
-        :param gpcam_initialized: (bool, default False) Enable training and output updates after initial sampling.
-                                  Updates may be deferred while further results remain queued.
-
-        :return: no return value
-        """
-        result = self.measurement_results_queue.get()
         self.gpcam_process_measurement(
-            result,
-            gpcam_initialized=gpcam_initialized,
-            has_pending_results=lambda: not self.measurement_results_queue.empty()
-        )
-        return
-
-    def gpcam_process_measurement(self, result, gpcam_initialized=False,
-                                 has_pending_results=None):
-        """
-        Process a completed observation using core bookkeeping and outputs.
-
-        No queue is read here. The optional has_pending_results callback is
-        checked after recording the result and updating pending work/progress,
-        at the original deferral point. If it returns True, remember any due
-        global training and defer training, outputs, and persistence. Direct
-        callers can omit it to process without deferral. The result must carry a
-        registered trial_id. Unknown/finished IDs are ignored. Errors propagate.
-        :param result: (dict) Completed observation containing a registered "trial_id", "position", "value",
-                       "variance", and stream metadata.
-        :param gpcam_initialized: (bool, default False) Enable pending placeholders, training, and output updates.
-        :param has_pending_results: (callable or None, default None) Zero-argument callback reporting whether more results await
-                                    processing. True defers training, outputs, and persistence; None disables deferral.
-
-        :return: no return value
-        """
-        trial_id = result['trial_id']
-        if trial_id not in self._in_flight:
-            logger.warning('Ignoring result for unknown or finished trial %s.', trial_id)
-            return
-        x = np.array([result['position']])
-        y = np.array([result['value']])
-        v = np.array([result['variance']])
-        print('Collected measurement results x, y, v: {}, {}, {}'.format(x, y, v))
-        print('\n')
-        self.gpcam_record_observation(result)
-
-        self.complete_trial(trial_id)
-        # add the number of already submitted iterations back
-        self.gp_iteration += len(self._in_flight)
-        progress = float(len(self.gpCAMstream)) / float(self.gpcam_iterations)
-        self.task_dict['progress'] = '{:.2f}%'.format(progress * 100)
-
-        if gpcam_initialized:
-            # Do not train if more points will be added from the main loop
-            if has_pending_results is not None and has_pending_results():
-                if len(self.gpCAMstream) % self.train_global_every == 0:
-                    self.skipped_global_training = True
-                return
-
-            # retell the gpCAM optimizer the measurements in progress
-            if self._in_flight:
-                meas_points = [trial.position for trial in self._in_flight.values()]
-                self.gpcam_add_pending_observations(meas_points)
-
-            # train
-            if len(self.gpCAMstream) % self.train_global_every == 0 or self.skipped_global_training:
-                self.gpcam_train(method='global')
-                self.skipped_global_training = False
-            else:
-                self.gpcam_train(method='local')
-            self.gpcam_refresh_outputs()
-
-        self.results_io()
-        self.trials_in_flight_save_to_file()
-        return
-
-    def gpcam_sample_initial_point(self, candidate_points=None, excluded_points=None):
-        """
-        Draw an initial candidate, avoiding supplied positions if possible.
-
-        Supply excluded positions as rows. Defaults to the evaluation grid.
-        Try up to twenty draws to avoid excluded positions. If all attempts fail,
-        return one extra unrestricted random draw.
-        Selection is best-effort: exhausted retries may return an excluded point.
-        Return the pool element unchanged; callers decide whether to copy it.
-        This does not register pending work or alter the model or iteration count.
-        :param candidate_points: (array-like or None, default None) Nonempty pool of candidate rows; None uses gp_evaluation_points.
-        :param excluded_points: (array-like or None, default None) Positions to avoid, supplied as rows; None excludes no points.
-
-        :return: (array-like) Selected pool element, which may be excluded if retries are exhausted.
-        """
-        if candidate_points is None:
-            candidate_points = self.gp_evaluation_points
-        if excluded_points is not None:
-            excluded_points = np.asarray(excluded_points)
-        for _ in range(20):
-            point = candidate_points[np.random.randint(len(candidate_points))]
-            if (excluded_points is None or excluded_points.size == 0
-                    or not np.any(np.all(excluded_points == point, axis=1))):
-                return point
-        return candidate_points[np.random.randint(len(candidate_points))]
-
-    def ask_points(self, n=1, bounds=None, start_index=None):
-        """
-        Suggest initial/acquisition GP points or lowest-count nonpending grid cells.
-
-        GP sampling mode is selected once per call. Suggestions do not register,
-        dispatch, advance counters/cursors, change the model, train, or save.
-        Grid eligibility is a missing result or count below miniter. Rank eligible
-        nonpending cells by completed n_iter, then cyclic distance from the cursor
-        in C-order flattened cell numbering. Select each cell at most once per
-        batch; return fewer than n rather than repeat or fall back to pending work.
-        The persistent cursor counts successful dispatches and resets on file
-        restart; pause/resume retains it. Callers commit cursor progress only after
-        registration/dispatch succeeds, not when requesting suggestions.
-        :param n: (int, default 1) Positive number of suggestions requested; grid mode may return fewer.
-        :param bounds: (array-like or None, default None) Continuous GP acquisition bounds, overridden
-                       by discrete candidates. Ignored for initial GP sampling and grid mode.
-        :param start_index: (int or None, default None) Nonnegative grid tie-breaking cursor override.
-                            None uses _grid_cursor; the origin is cursor modulo results.size.
-                            Ignored in gpCAM mode.
-
-        :return: (dict) GP positions under "x" with acquisition metadata when available; grid results
-                 contain "x" (N x D), "indices", flattened "itlabels", proposed "next_index"
-                 (cursor + N), "exhausted" (all available cells selected), "blocked" (no available
-                 cells but trials remain pending), and "complete" (no cells need work and no trials remain).
-        """
-        if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 1:
-            raise ValueError('n must be a positive integer.')
-        if self.optimizer == 'gpcam':
-            return self.gpcam_ask_points(n=n, bounds=bounds)
-        if self.optimizer != 'grid':
-            raise ValueError('Unsupported optimizer: ' + str(self.optimizer))
-        cursor = self._grid_cursor if start_index is None else start_index
-        if (isinstance(cursor, (bool, np.bool_)) or
-                not isinstance(cursor, (int, np.integer)) or cursor < 0):
-            raise ValueError('start_index must be a nonnegative integer or None.')
-
-        needs_work = np.isnan(self.results) | (self.n_iter < self.miniter)
-        eligible = np.flatnonzero(needs_work)
-        pending = set()
-        for trial in self._in_flight.values():
-            try:
-                index = self.gridsearch_nearest_indices(trial.position)
-            except ValueError:
-                # An off-grid pending trial cannot reserve an unrelated cell;
-                # it still prevents completion until its result is handled.
-                continue
-            pending.add(np.ravel_multi_index(index, self.steplist))
-        available = np.asarray([label for label in eligible if label not in pending], dtype=np.intp)
-        if len(available):
-            distances = (available - int(cursor) % self.results.size) % self.results.size
-            order = np.lexsort((distances, self.n_iter.ravel()[available]))
-            labels = available[order[:n]].tolist()
-        else:
-            labels = []
-        indices = [tuple(np.unravel_index(label, self.steplist)) for label in labels]
-        positions = [[axis[index[d]] for d, axis in enumerate(self.axes)] for index in indices]
-        return {
-            'x': np.asarray(positions, dtype=float).reshape(-1, len(self.axes)),
-            'indices': indices,
-            'itlabels': labels,
-            'next_index': int(cursor) + len(labels),
-            'exhausted': len(labels) == len(available),
-            'blocked': not len(available) and bool(self._in_flight),
-            'complete': not len(eligible) and not self._in_flight,
-        }
-
-    def gpcam_ask_points(self, n=1, bounds=None):
-        """
-        Suggest initial samples or ask gpCAM, selecting one mode for the whole batch.
-
-        When the completed observation count is below gpcam_init_dataset_size at entry, return all
-        n points from initial sampling, even when the batch crosses that threshold.
-        Every initial point is drawn randomly from gp_discrete_points when supplied,
-        otherwise gp_evaluation_points. Draws avoid completed, pending, and earlier
-        batch points for twenty attempts, then take one unrestricted draw on
-        exhaustion. Avoidance is best-effort. Initial sampling ignores continuous
-        bounds. No counters or pending/model state change.
-        Otherwise, default continuous bounds are the axis endpoints. Explicit discrete
-        candidates take precedence and retain their list representation, which
-        gpCAM distinguishes from an ndarray of continuous bounds. Return the
-        full ask result; callers own selection, dispatch, pending observations,
-        training, and iteration bookkeeping.
-        :param n: (int, default 1) Positive number of initial samples or acquisition suggestions requested.
-        :param bounds: (array-like or None, default None) D x 2 continuous bounds. None uses axis endpoints.
-                       Configured discrete candidates take precedence over continuous bounds.
-
-        :return: (dict) Initial candidate rows under "x", or the full gpCAM ask result including
-                 suggested positions under "x" and acquisition information.
-        """
-        if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 1:
-            raise ValueError('n must be a positive integer.')
-        if len(self.gpCAMstream) < self.gpcam_init_dataset_size:
-            used_points = [trial.position for trial in self._in_flight.values()]
-            used_points.extend(self.gpCAMstream['position'].to_list())
-            pool = (self.gp_discrete_points if self.gp_discrete_points is not None
-                    else self.gp_evaluation_points)
-            points = []
-            for _ in range(n):
-                point = self.gpcam_sample_initial_point(
-                    candidate_points=pool, excluded_points=used_points,
-                )
-                points.append(point)
-                used_points.append(point)
-            return {'x': points}
-
-        if self.gp_discrete_points is not None:
-            input_set = self.gp_discrete_points
-        elif bounds is not None:
-            input_set = np.array(bounds)
-        else:
-            input_set = np.array([(axis[0], axis[-1]) for axis in self.axes])
-        return self.my_ae.ask(
-            input_set=input_set,
-            n=n,
-            method='global',
-            acquisition_function=self.acq_func,
-            info=True,
-        )
+            self.measurement_results_queue.get(),
+            has_pending_results=lambda: not self.measurement_results_queue.empty())
 
     def gpcam_optimization_loop(self):
         """
@@ -1172,13 +1087,12 @@ class Gp:
         available capacity, capped by the remaining total trial budget; a batch
         stays entirely initial even when it crosses the initial-sampling quota.
         Only completed observations count toward that quota; pending trials do not
-        trigger acquisition. Acquisition waits for real observations, then globally trains and predicts
-        once. Retain this readiness across pause/resume; model reconstruction and
-        dataset replacement invalidate it. Each acquisition dispatch asks for one
+        trigger acquisition. Shared recording and suggestion APIs own acquisition
+        preparation; this scheduler does not track its readiness. Each acquisition dispatch asks for one
         point, inserts its placeholder, and trains locally before collecting again.
         Result collection retains its deferred global/local training policy.
-        Pause drains outstanding results without dispatch or initial transition
-        training; cancellation or measurement failure exits immediately.
+        Pause drains outstanding results without dispatch; eligible nondeferred
+        results still train. Cancellation or measurement failure exits immediately.
 
         :return: (bool) True if completed observations reach gpcam_iterations, False otherwise.
         """
@@ -1187,7 +1101,7 @@ class Gp:
 
         while not self.task_dict['cancelled'] and not self.measurement_aborted:
             if not self.measurement_results_queue.empty():
-                self.gpcam_collect_measurement(gpcam_initialized=self._acquisition_ready)
+                self.gpcam_collect_measurement()
                 continue
 
             if self.task_dict['paused']:
@@ -1200,29 +1114,10 @@ class Gp:
                 break
 
             initial_sampling = len(self.gpCAMstream) < self.gpcam_init_dataset_size
-            if not initial_sampling and not self._acquisition_ready:
-                # Also guard zero-initial-sample configurations: never train,
-                # predict, or ask a data-free GP.
-                if not len(self.gpCAMstream):
-                    if not self._in_flight:
-                        raise RuntimeError(
-                            'Acquisition requires a real observation or a pending initial trial. '
-                            'Use a positive gpcam_init_dataset_size for an empty dataset.'
-                        )
-                    time.sleep(5)
-                    continue
-                # Replace temporary data before restoring pending points exactly
-                # once, including after restart with existing placeholders.
-                self.gpcam_init_ae(just_gpcamstream=True)
-                self.gp_iteration += len(self._in_flight)
-                if self._in_flight:
-                    self.gpcam_add_pending_observations(
-                        [trial.position for trial in self._in_flight.values()])
-                self.gpcam_train(method='global')
-                self.gpcam_prediction()
-                self.skipped_global_training = False
-                self._acquisition_ready = True
-                # A result may have arrived during training.
+            if not initial_sampling and not len(self.gpCAMstream):
+                if not self._in_flight:
+                    raise RuntimeError('Acquisition requires a real observation or a pending initial trial.')
+                time.sleep(5)
                 continue
 
             capacity = self.parallel_measurements - len(self._in_flight)
@@ -1233,6 +1128,8 @@ class Gp:
 
             count = min(capacity, remaining) if initial_sampling else 1
             suggestions = self.ask_points(n=count)
+            if not self.measurement_results_queue.empty():
+                continue
             points = suggestions['x'] if initial_sampling else suggestions['x'][:1]
             for point in points:
                 if (self.task_dict['cancelled'] or self.task_dict['paused'] or
@@ -1243,269 +1140,13 @@ class Gp:
                 if self.measurement_aborted:
                     break
                 if not initial_sampling:
-                    self.gpcam_add_pending_observations(np.asarray(point).reshape(1, -1))
+                    self.gpcam_phantom_tell(np.asarray(point).reshape(1, -1))
                     self.gpcam_train(method='local')
 
         if not self._in_flight:
             self.trials_in_flight_delete_file()
 
         return len(self.gpCAMstream) >= self.gpcam_iterations
-
-
-    def gpcam_prediction(self, max_samplesize=500):
-        """
-        Predict the posterior mean and variance on the configured evaluation points.
-        Store the prediction arrays and sampled mutual information on this object.
-        :param max_samplesize: (int, default 500) Maximum number of evaluation points sampled for posterior variance
-                               and mutual information. Variance is interpolated when only a subset is sampled.
-
-        :return: no return value
-        """
-
-        def scale_up(dsgrid, dsvalues, usgrid):
-            """
-            Interpolates a (downscaled) discreate grid of values onto a denser (upscaled) grid
-            :param dsgrid: (np array) the discrete set of downscaled grid positions
-            :param dsvalues: (np array) the discrete set of downscaled grid values
-            :param usgrid:  (np array) the upscaled grid positions
-            :return: (np array) the upscaled grid values
-            """
-
-            dsgrid = np.asarray(dsgrid)
-            usgrid = np.asarray(usgrid)
-            n_dim = 1 if dsgrid.ndim == 1 else dsgrid.shape[1]
-
-            if n_dim == 1:
-                # one-dimensional grid
-                x = dsgrid.reshape(-1)
-                order = np.argsort(x)
-                x = x[order]
-                y = np.asarray(dsvalues)[order]
-                interp_var = interp1d(x, y, bounds_error=False, fill_value="extrapolate", kind="linear")
-                usvalues = interp_var(usgrid.reshape(-1))
-            else:
-                # multi-dimensional grid
-                interp_var = LinearNDInterpolator(dsgrid, dsvalues, fill_value=np.nan)
-                usvalues = interp_var(usgrid)
-
-            # replace and nan for grid positions outside the convex hull defined by the dsgrid points with nearest
-            # neighbor interpolation
-            if np.isnan(usvalues).any():
-                nn_interp = NearestNDInterpolator(dsgrid, dsvalues)
-                nan_mask = np.isnan(usvalues)
-                usvalues[nan_mask] = nn_interp(usgrid[nan_mask])
-
-            return usvalues
-
-        prediction_positions = self.gp_evaluation_points
-
-        # Use sparse prediction points for variance and mutual information
-        n = prediction_positions.shape[0]
-        sample_size = min(n, max_samplesize)
-        idx = np.random.choice(n, sample_size, replace=False)
-        sparse_positions = prediction_positions[idx]
-
-        self.prediction_gpcam = self.my_ae.posterior_mean(prediction_positions)["m(x)"]
-        # self.prediction_gpcam = mean.reshape(self.steplist)
-
-        # Variance is expensive to calculate above 2 dimensions and for many points. Use sparse samples
-        sparse_variance = self.my_ae.posterior_covariance(sparse_positions, variance_only=True,
-                                                          add_noise=False)["v(x)"]
-        if sample_size == n:
-            # Every candidate was evaluated, so only undo the sampling order.
-            # Interpolation is unnecessary and fails for valid discrete spaces
-            # containing a single point or collinear points in several dimensions.
-            self.prediction_var_gpcam = np.empty_like(sparse_variance)
-            self.prediction_var_gpcam[idx] = sparse_variance
-        else:
-            # Scale back up only when variance points were actually downsampled.
-            self.prediction_var_gpcam = scale_up(sparse_positions, sparse_variance, prediction_positions)
-        # self.prediction_var_gpcam = var.reshape(self.steplist)
-
-        mutual_information = self.my_ae.gp_mutual_information(sparse_positions)['mutual information']
-        self.mutual_information_gpcam = float(mutual_information)
-
-    def gpcam_save_discrete_evaluation_points(self):
-        """
-        Save configured discrete candidates to evaluation_points.json in the project directory.
-        Do nothing when discrete candidates are not configured.
-
-        :return: no return value
-        """
-        if self.gp_discrete_points is None:
-            return
-        packed = pack(self.gp_discrete_points)
-        with open(path.join(self.spath, 'evaluation_points.json'), 'w') as file:
-            json.dump(packed, file)
-
-    def gpcam_train(self, method='mcmc'):
-        """
-        Train GP hyperparameters after nudging them inside their configured bounds.
-        :param method: (string, default "mcmc") Training method passed to gpCAM, such as "global", "local", or "mcmc".
-
-        :return: no return value
-        """
-        def _hyperparameters_inside_bounds(hyperparameters, bounds, rel_eps=1e-12):
-            """
-            Return hyperparameters safely inside finite bounds.
-
-            This avoids failures in optimizers that internally rescale parameters to
-            [0, 1] and then reject tiny floating-point excursions outside that range.
-            Values exactly on a finite lower or upper bound are nudged inward by a
-            small relative amount. Infinite bounds, if ever used, are left unchanged.
-            """
-            hyperparameters = np.asarray(hyperparameters, dtype=float)
-            bounds = np.asarray(bounds, dtype=float)
-
-            lower = bounds[:, 0]
-            upper = bounds[:, 1]
-            width = upper - lower
-
-            safe_lower = np.where(
-                np.isfinite(lower) & np.isfinite(width),
-                lower + rel_eps * width,
-                lower,
-            )
-            safe_upper = np.where(
-                np.isfinite(upper) & np.isfinite(width),
-                upper - rel_eps * width,
-                upper,
-            )
-
-            return np.minimum(np.maximum(hyperparameters, safe_lower), safe_upper)
-
-        # SciPy's differential_evolution rescales x0 into [0, 1] internally.
-        # If a hyperparameter sits exactly on a bound, floating-point roundoff can
-        # produce a tiny value such as -1e-16 after scaling, which SciPy treats as
-        # outside the bounds.  Therefore, nudge hyperparameters slightly inside the
-        # open interval before training instead of clipping exactly to the bounds.
-        self.my_ae.set_hyperparameters(
-            _hyperparameters_inside_bounds(self.my_ae.hyperparameters, self.hyper_bounds)
-        )
-        # print('New hyperparameters: ', self.my_ae.hyperparameters)
-        self.my_ae.train(
-            hyperparameter_bounds=self.hyper_bounds,
-            method=method,
-            max_iter=10000
-        )
-
-    def gridsearch_nearest_indices(self, position, tolerance=0.1):
-        """
-        Return the nearest grid point's index tuple, or raise ValueError.
-
-        Each coordinate must be within ``tolerance`` times the local axis
-        spacing of its nearest grid coordinate (inclusive). For nonuniform
-        axes, use the adjacent interval toward the supplied coordinate; beyond
-        an endpoint use its only adjacent interval. Singleton axes require an
-        exact match. Tolerance is a finite nonnegative fraction; zero is exact.
-        Equal-distance ties choose the lower coordinate. No Cartesian grid is
-        materialized, and returned indices refer to the original axis ordering.
-        :param position: (array-like) One finite measured coordinate per grid axis.
-        :param tolerance: (float, default 0.1) Finite nonnegative fraction of local axis spacing allowed for matching.
-                          Zero requires an exact match; positions outside tolerance raise ValueError.
-
-        :return: (tuple of int) Nearest grid indices in the original axis ordering.
-        """
-        position = np.asarray(position, dtype=float)
-        tolerance = float(tolerance)
-        if position.shape != (len(self.axes),) or not np.isfinite(position).all():
-            raise ValueError('Position must contain one finite coordinate per grid axis.')
-        if not np.isfinite(tolerance) or tolerance < 0:
-            raise ValueError('Grid tolerance must be a finite nonnegative fraction.')
-
-        indices = []
-        for axis, value in zip(self.axes, position):
-            axis = np.asarray(axis, dtype=float)
-            if axis.ndim != 1 or axis.size == 0 or not np.isfinite(axis).all():
-                raise ValueError('Grid axes must be nonempty finite one-dimensional arrays.')
-            order = np.argsort(axis)
-            ordered = axis[order]
-            if np.any(np.diff(ordered) <= 0):
-                raise ValueError('Grid axis coordinates must be distinct.')
-            nearest = int(np.argmin(np.abs(ordered - value)))
-            distance = abs(ordered[nearest] - value)
-            if distance != 0:
-                if len(ordered) == 1:
-                    raise ValueError('Position does not match the singleton grid axis.')
-                neighbor = nearest + (1 if value > ordered[nearest] else -1)
-                neighbor = min(max(neighbor, 0), len(ordered) - 1)
-                if neighbor == nearest:
-                    neighbor = 1 if nearest == 0 else nearest - 1
-                spacing = abs(ordered[neighbor] - ordered[nearest])
-                limit = tolerance * spacing
-                # Allow arithmetic roundoff at the inclusive tolerance boundary,
-                # without introducing an absolute tolerance for very fine grids.
-                if distance > limit and not np.isclose(distance, limit, rtol=1e-12, atol=0):
-                    raise ValueError('Position is outside the grid matching tolerance.')
-            indices.append(int(order[nearest]))
-        return tuple(indices)
-
-    def gridsearch_record_observation(self, indices, value, variance, compatibility_sigma=2.):
-        """
-        Merge one independent reading into a grid cell; return whether retained.
-
-        Stored variance is the uncertainty of the weighted mean, not the spread
-        of individual readings. Its inverse already includes the weight of all
-        retained observations; multiplying again by n_iter would double-count.
-        Compatibility uses compatibility_sigma combined standard deviations.
-        An incompatible reading replaces a singleton, but is rejected once two
-        or more observations support the stored mean. Counts track only retained
-        observations. Callers own lookup, pending tasks, plotting, and saving.
-        :param indices: (tuple of int) Grid cell receiving the observation.
-        :param value: (float or scalar array) Finite measurement value.
-        :param variance: (float or scalar array) Finite nonnegative measurement variance; zero denotes an exact estimate.
-        :param compatibility_sigma: (float, default 2.0) Finite nonnegative compatibility threshold in combined standard deviations.
-
-        :return: (bool) True if the observation is retained, False if incompatible with a mean supported
-                 by at least two retained observations.
-        """
-        value = float(np.asarray(value).item())
-        variance = float(np.asarray(variance).item())
-        compatibility_sigma = float(compatibility_sigma)
-        if not math.isfinite(value) or not math.isfinite(variance) or variance < 0:
-            raise ValueError('Grid readings require a finite value and a finite nonnegative variance.')
-        if not math.isfinite(compatibility_sigma) or compatibility_sigma < 0:
-            raise ValueError('Compatibility threshold must be finite and nonnegative.')
-
-        count = float(self.n_iter[indices])
-        old_value = float(self.results[indices])
-        if not math.isfinite(count) or count < 0 or not count.is_integer():
-            raise ValueError('Grid observation count must be a nonnegative integer.')
-        if count == 0 or math.isnan(old_value):
-            mean, mean_variance, count = value, variance, 1
-        else:
-            old_variance = float(self.variances[indices])
-            if not math.isfinite(old_value) or not math.isfinite(old_variance) or old_variance < 0:
-                raise ValueError('Stored grid statistics must have finite values and nonnegative variance.')
-            threshold = compatibility_sigma * math.hypot(math.sqrt(old_variance), math.sqrt(variance))
-            compatible = abs(value - old_value) <= threshold
-            if not compatible:
-                if count > 1:
-                    logger.warning('Rejected incompatible grid reading at %s: value=%s, stored=%s, count=%s.',
-                                   indices, value, old_value, count)
-                    return False
-                logger.warning('Replaced incompatible singleton at %s: old=%s, new=%s.',
-                               indices, old_value, value)
-                mean, mean_variance, count = value, variance, 1
-            else:
-                # Zero variance denotes an exact value. Handle its infinite
-                # precision explicitly rather than dividing by zero.
-                if old_variance == 0:
-                    mean, mean_variance = old_value, 0.
-                elif variance == 0:
-                    mean, mean_variance = value, 0.
-                else:
-                    scale = min(old_variance, variance)
-                    old_weight, new_weight = scale / old_variance, scale / variance
-                    total_weight = old_weight + new_weight
-                    mean = (old_weight / total_weight) * old_value + (new_weight / total_weight) * value
-                    mean_variance = scale / total_weight
-                count += 1
-
-        self.results[indices] = mean
-        self.variances[indices] = mean_variance
-        self.n_iter[indices] = count
-        return True
 
     def gridsearch_collect_measurement(self):
         """
@@ -1514,46 +1155,7 @@ class Gp:
         :return: no return value
         """
         result = self.measurement_results_queue.get()
-        return self.gridsearch_process_measurement(result)
-
-    def gridsearch_process_measurement(self, result):
-        """
-        Process a supplied result using core grid bookkeeping and outputs.
-
-        Updates the nearest cell, completes matching pending work, updates
-        progress, saves observations and remaining pending trials, and plots
-        without reading a queue. Errors propagate.
-        Requires a registered trial_id; unknown/finished IDs are ignored.
-        :param result: (dict) Completed measurement with a registered "trial_id", "position", scalar "value",
-                       and scalar "variance".
-
-        :return: no return value
-        """
-        trial_id = result['trial_id']
-        if trial_id not in self._in_flight:
-            logger.warning('Ignoring result for unknown or finished trial %s.', trial_id)
-            return
-        x = np.array([result['position']])
-        # One measurement fills one scalar grid cell. NumPy 2 no longer
-        # implicitly converts one-element arrays when assigning to a scalar.
-        y = np.asarray(result['value']).item()
-        v = np.asarray(result['variance']).item()
-        print('Collected measurement results x, y, v: {}, {}, {}'.format(x, y, v))
-        print('\n')
-
-        indices = self.gridsearch_nearest_indices(result['position'])
-        self.gridsearch_record_observation(indices, y, v)
-
-        self.complete_trial(trial_id)
-        # Progress belongs to the completed cell, which may differ from the
-        # latest selection when several measurements are outstanding.
-        progress = float(np.ravel_multi_index(tuple(indices), self.steplist)) / float(np.prod(self.steplist))
-        self.task_dict['progress'] = '{:.2f}%'.format(progress * 100)
-
-        self.results_io()
-        self.trials_in_flight_save_to_file()
-        self.plot_results()
-        return
+        self.gridsearch_process_measurement(result)
 
     def gridsearch_optimization_loop(self):
         """
@@ -1592,9 +1194,137 @@ class Gp:
             not np.any(np.isnan(self.results) | (self.n_iter < self.miniter))
         )
 
+    def run(self, task_dict=None):
+        """
+        Invoke the configured optimization loop once using ordered startup preparation.
+        The optimizer loop owns iteration; this method never retries or resumes it.
+        A paused object returns immediately without preparing or shutting down hardware.
+        Direct callers must serialize lifecycle calls: wait for this call to exit,
+        resume explicitly with prepare_resume(), then call run() again if desired.
+        Hardware remains prepared while paused and is shut down on other normal exits.
+        On normal exit, status is paused when retaining hardware or idle after shutdown.
+        :param task_dict: (dict or None, default None) Shared control/status dictionary containing "cancelled" and
+                          "paused". The loop updates status and progress without changing these flags.
+                          None retains the object's existing control dictionary.
 
-    def plot_array(self, arr_value, arr_variance=None, filename='plot', mark_maximum=False, valmin=None, valmax=None,
-                   levels=20, niceticks=False, vallabel='z', support_points=None):
+        :return: (bool) True for paused entry or after the loop exits and required shutdown succeeds.
+                 False for an unsupported optimizer or explicitly handled preparation, measurement, or shutdown
+                 failures; other errors propagate. This reports execution success, not completion of all iterations.
+        """
+        if task_dict is not None:
+            self.task_dict = task_dict
+        if self.task_dict['paused']:
+            return True
+
+        if self.optimizer != 'grid' and self.optimizer != 'gpcam':
+            self.task_dict['status'] = 'failure - optimization method not implemented'
+            return False
+
+        if not self.prepare_start():
+            return False
+        self.task_dict['status'] = 'running'
+
+        if self.optimizer == 'grid':
+            self.gridsearch_optimization_loop()
+        elif self.optimizer == 'gpcam':
+            self.gpcam_optimization_loop()
+
+        if self.measurement_aborted:
+            if self.task_dict['status'] == 'failure':
+                self.task_dict['status'] = 'failure - PSE failed during optimization'
+                return False
+
+        if not self.task_dict['paused']:
+            # only shut down hardware if not paused
+            if not self.gp_hardware_shutdown():
+                self.task_dict['status'] = 'failure - Could not shutdown hardware'
+                return False
+            self._hardware_prepared = False
+
+        self.task_dict['status'] = 'paused' if self.task_dict['paused'] else 'idle'
+        return True
+
+    def work_on_iteration(self, position, itlabel):
+        """
+        Dispatches one registered grid or gpCAM measurement in a worker thread.
+        A successful grid worker start advances the tie-breaking cursor once;
+        failed registration or worker start does not consume cursor progress.
+        :param position: (array-like) Requested parameter values, one per optimized parameter.
+        :param itlabel: (any) Storage or iteration label identifying the requested measurement.
+
+        :return: (None or tuple) None after dispatch or a handled RuntimeError; (None, None) if already cancelled.
+        """
+        if self.task_dict['cancelled']:
+            self.task_dict['status'] = 'stopping'
+            self.measurement_aborted = True
+            return None, None
+
+        trial_id = self.register_trial(position, itlabel=itlabel)
+
+        optpars = {}
+        # cycle through all parameters
+        for isim, row in enumerate(self.exp_par.itertuples()):
+            optvalue = position[isim]
+            optpars[row.name] = optvalue
+
+        print(itlabel, optpars)
+        try:
+            q = self.measurement_results_queue
+            entry = {'parameter names': self.exp_par['name'].to_list(), 'position': np.array(position, copy=True),
+                     'trial_id': trial_id, 'itlabel': itlabel, 'value': None, 'variance': None}
+            try:
+                p = Thread(
+                    target=self.do_measurement,
+                    args=(optpars, itlabel, entry, q)
+                )
+                p.start()
+            except Exception:
+                # No worker owns this registration if construction/start failed.
+                self._in_flight.pop(trial_id, None)
+                raise
+            if self.optimizer == 'grid':
+                self._grid_cursor += 1
+            self.trials_in_flight_save_to_file()
+        except RuntimeError as e:
+            print('Measurement failed outside of GP {}'.format(e))
+            self.task_dict['status'] = 'failure'
+            self.measurement_aborted = True
+
+        return None
+
+    # ---------------------------------------------------------------------------------
+    # I/O routines
+    # ---------------------------------------------------------------------------------
+
+    def gpcam_load_discrete_evaluation_points(self, filename):
+        """
+        Load packed JSON candidates and update both prediction and acquisition points.
+        :param filename: (string or PathLike) Packed JSON file containing a nonempty finite numeric V x D array.
+
+        :return: no return value
+        """
+        with open(filename, 'r') as file:
+            packed = json.load(file)
+        # Loading after construction must update both views, just like list or
+        # ndarray inputs, so predictions do not keep using an obsolete grid.
+        self._set_discrete_evaluation_points(unpack(packed))
+
+    def gpcam_save_discrete_evaluation_points(self):
+        """
+        Save configured discrete candidates to evaluation_points.json in the project directory.
+        Do nothing when discrete candidates are not configured.
+
+        :return: no return value
+        """
+        if self.gp_discrete_points is None:
+            return
+        packed = pack(self.gp_discrete_points)
+        with open(path.join(self.spath, 'evaluation_points.json'), 'w') as file:
+            json.dump(packed, file)
+
+    def plot_array(self, arr_value, arr_variance=None, filename='plot', mark_maximum=False,
+                   valmin=None, valmax=None, levels=20, niceticks=False, vallabel='z',
+                   support_points=None):
 
         # onecolormaps = [plt.cm.Greys, plt.cm.Purples, plt.cm.Blues, plt.cm.Greens, plt.cm.Oranges, plt.cm.Reds]
         """
@@ -1760,55 +1490,6 @@ class Gp:
                     plt.savefig(hypars_path + '.png')
                     plt.close('all')
 
-    def run(self, task_dict=None):
-        """
-        Invoke the configured optimization loop once using ordered startup preparation.
-        The optimizer loop owns iteration; this method never retries or resumes it.
-        A paused object returns immediately without preparing or shutting down hardware.
-        Direct callers must serialize lifecycle calls: wait for this call to exit,
-        resume explicitly with prepare_resume(), then call run() again if desired.
-        Hardware remains prepared while paused and is shut down on other normal exits.
-        On normal exit, status is paused when retaining hardware or idle after shutdown.
-        :param task_dict: (dict or None, default None) Shared control/status dictionary containing "cancelled" and
-                          "paused". The loop updates status and progress without changing these flags.
-                          None retains the object's existing control dictionary.
-
-        :return: (bool) True for paused entry or after the loop exits and required shutdown succeeds.
-                 False for an unsupported optimizer or explicitly handled preparation, measurement, or shutdown
-                 failures; other errors propagate. This reports execution success, not completion of all iterations.
-        """
-        if task_dict is not None:
-            self.task_dict = task_dict
-        if self.task_dict['paused']:
-            return True
-
-        if self.optimizer != 'grid' and self.optimizer != 'gpcam':
-            self.task_dict['status'] = 'failure - optimization method not implemented'
-            return False
-
-        if not self.prepare_start():
-            return False
-        self.task_dict['status'] = 'running'
-
-        if self.optimizer == 'grid':
-            self.gridsearch_optimization_loop()
-        elif self.optimizer == 'gpcam':
-            self.gpcam_optimization_loop()
-
-        if self.measurement_aborted:
-            if self.task_dict['status'] == 'failure':
-                self.task_dict['status'] = 'failure - PSE failed during optimization'
-                return False
-
-        if not self.task_dict['paused']:
-            # only shut down hardware if not paused
-            if not self.gp_hardware_shutdown():
-                self.task_dict['status'] = 'failure - Could not shutdown hardware'
-                return False
-            self._hardware_prepared = False
-
-        self.task_dict['status'] = 'paused' if self.task_dict['paused'] else 'idle'
-        return True
 
     def results_io(self, load=False):
         """
@@ -1874,51 +1555,594 @@ class Gp:
         else:
             raise NotImplementedError('Unknown optimization method')
 
+    # ---------------------------------------------------------------------------------
+    # core optimization routines
+    # ---------------------------------------------------------------------------------
 
-    def work_on_iteration(self, position, itlabel):
+    def gpcam_record_observation(self, result, defer_updates=False):
         """
-        Dispatches one registered grid or gpCAM measurement in a worker thread.
-        A successful grid worker start advances the tie-breaking cursor once;
-        failed registration or worker start does not consume cursor progress.
-        :param position: (array-like) Requested parameter values, one per optimized parameter.
-        :param itlabel: (any) Storage or iteration label identifying the requested measurement.
+        Append a real observation and replace the model's data from the stream.
 
-        :return: (None or tuple) None after dispatch or a handled RuntimeError; (None, None) if already cancelled.
+        Uses the existing observation-record format, including caller metadata.
+        The optimizer must already exist. Rebuilding removes temporary pending
+        observations and resets gp_iteration to the number of real observations.
+        Retire this trial before restoring remaining pending placeholders. Unless
+        deferred, apply the shared acquisition transition or established training
+        cadence. Callers own synchronization, persistence, and error handling.
+        :param result: (dict) Completed stream record containing a distinct nonempty "trial_id", "position",
+                       "value", "variance", and any stream metadata supplied by the caller.
+        :param defer_updates: (bool, default False) Record/retire only; caller must later invoke
+                              gpcam_update_acquisition_model(method=None, outputs=True,
+                              force=True, refresh_data=False) when its update policy permits.
+
+        :return: no return value
         """
-        if self.task_dict['cancelled']:
-            self.task_dict['status'] = 'stopping'
-            self.measurement_aborted = True
-            return None, None
+        if not isinstance(result['trial_id'], str) or not result['trial_id']:
+            raise ValueError('Observation trial ID must be a nonempty string.')
+        if result['trial_id'] in self.gpCAMstream['trial_id'].values:
+            raise ValueError('Observation trial ID is already recorded: ' + result['trial_id'])
+        self.gpCAMstream.loc[len(self.gpCAMstream)] = result
+        self.gpcam_init_ae(just_gpcamstream=True)
+        self.complete_trial(result['trial_id'])
+        if not defer_updates:
+            self.gpcam_update_acquisition_model(
+                method=None, outputs=True, force=True, refresh_data=False)
 
-        trial_id = self.register_trial(position, itlabel=itlabel)
+    def gpcam_replace_dataset(self, data_points):
+        """
+        Replace real observations from parameter-name records and reload data.
 
-        optpars = {}
-        # cycle through all parameters
-        for isim, row in enumerate(self.exp_par.itertuples()):
-            optvalue = position[isim]
-            optpars[row.name] = optvalue
+        Records contain ``trial_id``, ``parameters``, ``value``, and optional ``variance``.
+        Preserve the existing replacement defaults: absent parameters become
+        zero, and missing, None, or zero variance uses signal_estimate * 1e-6.
+        Existing stream columns are retained, with sequential iteration labels.
+        The optimizer must exist; callers own pending trials, training, status,
+        synchronization, and persistence. Errors propagate without rollback.
 
-        print(itlabel, optpars)
-        try:
-            q = self.measurement_results_queue
-            entry = {'parameter names': self.exp_par['name'].to_list(), 'position': np.array(position, copy=True),
-                     'trial_id': trial_id, 'itlabel': itlabel, 'value': None, 'variance': None}
-            try:
-                p = Thread(
-                    target=self.do_measurement,
-                    args=(optpars, itlabel, entry, q)
+        An empty replacement creates a data-free optimizer, preserving current
+        hyperparameters, and resets the stream and iteration count. Pending
+        trials remain the caller's responsibility.
+        Replacement invalidates core acquisition-training readiness.
+        :param data_points: (iterable of dict) Replacement records with distinct nonempty "trial_id", a "parameters"
+                            mapping, "value", and optional "variance". An empty iterable clears the real dataset.
+
+        :return: no return value
+        """
+        self._acquisition_ready = False
+        self.gpCAMstream = self.gpCAMstream.iloc[0:0].copy()
+        trial_ids = set()
+        for dp in data_points:
+            trial_id = dp['trial_id']
+            if not isinstance(trial_id, str) or not trial_id or trial_id in trial_ids:
+                raise ValueError('Replacement observations require distinct nonempty trial IDs.')
+            trial_ids.add(trial_id)
+            params = dp.get("parameters", {})
+            position = np.array(
+                [params.get(row.name, 0.0) for row in self.exp_par.itertuples()]
+            )
+            variance = float(dp.get("variance") or self.signal_estimate * 1e-6)
+            self.gpCAMstream.loc[len(self.gpCAMstream)] = {
+                "trial_id": trial_id,
+                "parameter names": self.exp_par["name"].to_list(),
+                "position": position,
+                "value": float(dp["value"]),
+                "variance": variance,
+                "mutual information": None,
+                "itlabel": len(self.gpCAMstream),
+            }
+
+        self.gpcam_init_ae(just_gpcamstream=True)
+
+    def gpcam_phantom_tell(self, points):
+        """
+        Append temporary posterior-mean observations for supplied positions.
+
+        Accept a single position or a batch with one position per row. Means
+        are evaluated for the whole batch before appending it to the optimizer.
+        Do nothing until nonempty real data meet the initial-data quota.
+        The optimizer must already have data. Callers own pending-point tracking,
+        synchronization, and training; the real observation stream is unchanged.
+        :param points: (array-like) Single position of length D or batch of shape V x D. Empty input is ignored.
+                       Placeholder variance is signal_estimate * 1e-7.
+
+        :return: no return value
+        """
+        # Defer phantoms until the initial-data threshold is met. Initial
+        # suggestions are random and exclude pending positions directly, so early
+        # posterior predictions add work and failure paths without aiding selection.
+        # Still require real data when the configured threshold is zero.
+        if not self.gpcam_acquisition_eligible():
+            return
+        points = np.atleast_2d(points)
+        if points.size == 0:
+            return
+        pred_mean = np.atleast_1d(self.my_ae.posterior_mean(points)["m(x)"])
+        pred_var = np.atleast_1d([self.signal_estimate * 1e-7] * points.shape[0])
+        self.my_ae.tell(points, pred_mean, pred_var, append=True)
+
+    def gpcam_refresh_outputs(self):
+        """
+        Predict, record diagnostics on the last observation, and plot.
+
+        Requires a model with data and a nonempty real observation stream.
+        Callers own training, status, synchronization, and persistence. Errors
+        propagate so each caller retains its existing failure policy.
+
+        :return: no return value
+        """
+        self.gpcam_prediction()
+        hypars = self.my_ae.get_hyperparameters().tolist()
+        for i, val in enumerate(hypars):
+            self.gpCAMstream.at[self.gpCAMstream.index[-1], f"hy{i}"] = val
+        self.gpCAMstream.at[self.gpCAMstream.index[-1], 'mutual information'] = self.mutual_information_gpcam
+        self.plot_results()
+
+    def gpcam_acquisition_eligible(self):
+        """
+        Check whether real observations permit acquisition preparation.
+
+        :return: (bool) True for a nonempty real dataset meeting the initial quota.
+        """
+        return (self.optimizer == 'gpcam' and len(self.gpCAMstream) > 0
+                and len(self.gpCAMstream) >= self.gpcam_init_dataset_size)
+
+    def gpcam_is_acquisition_ready(self):
+        """
+        Check successful preparation of the current acquisition model without changing it.
+
+        :return: (bool) True when an eligible model has completed acquisition preparation.
+        """
+        return self.my_ae is not None and self.gpcam_acquisition_eligible() and self._acquisition_ready
+
+    def gpcam_update_acquisition_model(self, method='global', outputs=False, force=False,
+                                  refresh_data=True, clear_skipped_training=False):
+        """
+        Update eligible real and pending model data, train, and refresh acquisition outputs.
+
+        Reuse an already-ready model unless force=True. Below-quota data do not trigger updates.
+        Failed training or prediction leaves readiness false and can be retried.
+        Preserve iteration accounting and leave registration and persistence to callers.
+        :param method: (str or None, default "global") Hyperparameter training method. None selects
+                       the observation-training policy after eligibility and reuse checks, including
+                       its ownership of deferred-global flags.
+        :param outputs: (bool, default False) Refresh diagnostics and plots as well as prediction.
+        :param force: (bool, default False) Update even an already prepared model.
+        :param refresh_data: (bool, default True) Reload real data before restoring pending placeholders.
+        :param clear_skipped_training: (bool, default False) Clear core's deferred-global flag after
+                                       successful training, before outputs. False leaves it caller-owned.
+                                       When method=None, the observation policy controls this instead.
+
+        :return: (bool) True if acquisition is ready, False when real data are insufficient.
+        """
+        if not self.gpcam_acquisition_eligible():
+            return False
+        if self.gpcam_is_acquisition_ready() and not force:
+            return True
+        manage_deferred_training = False
+        if method is None:
+            ready = self.gpcam_is_acquisition_ready()
+            method, manage_deferred_training = self.gpcam_observation_training_policy(ready)
+            clear_skipped_training = manage_deferred_training and ready and method == 'global'
+        if self.my_ae is None:
+            raise RuntimeError('Call initialize() before preparing acquisition.')
+        self._acquisition_ready = False
+        if refresh_data:
+            iteration = self.gp_iteration
+            self.gpcam_init_ae(just_gpcamstream=True)
+            self.gp_iteration = iteration
+        points = [trial.position for trial_id, trial in self._in_flight.items()
+                  if trial_id not in self.gpCAMstream['trial_id'].values]
+        self.gpcam_phantom_tell(points)
+        self.gpcam_train(method=method)
+        if clear_skipped_training:
+            self.skipped_global_training = False
+        if outputs:
+            self.gpcam_refresh_outputs()
+        else:
+            self.gpcam_prediction()
+        if manage_deferred_training and method == 'global':
+            self.skipped_global_training = False
+        self._acquisition_ready = True
+        return True
+
+    def record_progress(self):
+        """
+        Record completed-observation or retained-grid-reading progress as a percentage.
+
+        GP progress uses real observations divided by the configured trial target.
+        Grid progress sums retained readings capped at miniter per populated cell,
+        divided by the required readings across all cells. Missing results contribute
+        zero. At least one reading per cell and a denominator of one are used for
+        nonpositive targets. Clamp to 0–100 percent; pending work never contributes.
+        This scans grid arrays without maintaining incremental state. It does not
+        train, save, alter observations, or determine lifecycle completion.
+
+        :return: no return value
+        """
+        if self.optimizer == 'gpcam':
+            fraction = len(self.gpCAMstream) / max(self.gpcam_iterations, 1)
+        elif self.optimizer == 'grid':
+            required = max(self.miniter, 1)
+            retained = np.where(np.isnan(self.results), 0., np.clip(self.n_iter, 0., required))
+            fraction = float(np.sum(retained)) / max(self.results.size * required, 1)
+        else:
+            raise NotImplementedError('Unknown optimization method')
+        self.task_dict['progress'] = '{:.2f}%'.format(min(max(fraction, 0.), 1.) * 100)
+
+    def gpcam_process_measurement(self, result, has_pending_results=None):
+        """
+        Submit a complete worker record and raise returned errors after GP data saves.
+
+        No queue is retrieved here. An overriding submission adapter returning None
+        owns issue handling (as ROADMAP does).
+        :param result: (dict) Completed measurement with a registered trial_id and metadata.
+        :param has_pending_results: (callable or None, default None) Core queue check after bookkeeping.
+
+        :return: no return value
+        """
+        outcome = self.submit_result(result['trial_id'], result.get('value'), result.get('variance'),
+                                     result=result, has_pending_results=has_pending_results)
+        if outcome is not None:
+            _, issue = outcome
+            if issue is not None and issue.error is not None:
+                raise issue.error
+
+    def gpcam_sample_initial_point(self, candidate_points=None, excluded_points=None):
+        """
+        Draw an initial candidate, avoiding supplied positions if possible.
+
+        Supply excluded positions as rows. Defaults to the evaluation grid.
+        Try up to twenty draws to avoid excluded positions. If all attempts fail,
+        return one extra unrestricted random draw.
+        Selection is best-effort: exhausted retries may return an excluded point.
+        Return the pool element unchanged; callers decide whether to copy it.
+        This does not register pending work or alter the model or iteration count.
+        :param candidate_points: (array-like or None, default None) Nonempty pool of candidate rows; None uses gp_evaluation_points.
+        :param excluded_points: (array-like or None, default None) Positions to avoid, supplied as rows; None excludes no points.
+
+        :return: (array-like) Selected pool element, which may be excluded if retries are exhausted.
+        """
+        if candidate_points is None:
+            candidate_points = self.gp_evaluation_points
+        if excluded_points is not None:
+            excluded_points = np.asarray(excluded_points)
+        for _ in range(20):
+            point = candidate_points[np.random.randint(len(candidate_points))]
+            if (excluded_points is None or excluded_points.size == 0
+                    or not np.any(np.all(excluded_points == point, axis=1))):
+                return point
+        return candidate_points[np.random.randint(len(candidate_points))]
+
+    def gpcam_ask_points(self, n=1, bounds=None):
+        """
+        Suggest initial samples or ask gpCAM, selecting one mode for the whole batch.
+
+        When the completed observation count is below gpcam_init_dataset_size at entry, return all
+        n points from initial sampling, even when the batch crosses that threshold.
+        Every initial point is drawn randomly from gp_discrete_points when supplied,
+        otherwise gp_evaluation_points. Draws avoid completed, pending, and earlier
+        batch points for twenty attempts, then take one unrestricted draw on
+        exhaustion. Avoidance is best-effort. Initial sampling ignores continuous
+        bounds. No counters or pending registrations change. Eligible unprepared
+        models are restored, globally trained, and predicted before acquisition;
+        successful preparation is reused. Empty zero-quota acquisition raises.
+        Otherwise, default continuous bounds are the axis endpoints. Explicit discrete
+        candidates take precedence and retain their list representation, which
+        gpCAM distinguishes from an ndarray of continuous bounds. Return the
+        full ask result; callers own selection, dispatch, pending observations,
+        subsequent training, and iteration bookkeeping.
+        :param n: (int, default 1) Positive number of initial samples or acquisition suggestions requested.
+        :param bounds: (array-like or None, default None) D x 2 continuous bounds. None uses axis endpoints.
+                       Configured discrete candidates take precedence over continuous bounds.
+
+        :return: (dict) Initial candidate rows under "x", or the full gpCAM ask result including
+                 suggested positions under "x" and acquisition information.
+        """
+        if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 1:
+            raise ValueError('n must be a positive integer.')
+        if len(self.gpCAMstream) < self.gpcam_init_dataset_size:
+            used_points = [trial.position for trial in self._in_flight.values()]
+            used_points.extend(self.gpCAMstream['position'].to_list())
+            pool = (self.gp_discrete_points if self.gp_discrete_points is not None
+                    else self.gp_evaluation_points)
+            points = []
+            for _ in range(n):
+                point = self.gpcam_sample_initial_point(
+                    candidate_points=pool, excluded_points=used_points,
                 )
-                p.start()
-            except Exception:
-                # No worker owns this registration if construction/start failed.
-                self._in_flight.pop(trial_id, None)
-                raise
-            if self.optimizer == 'grid':
-                self._grid_cursor += 1
-            self.trials_in_flight_save_to_file()
-        except RuntimeError as e:
-            print('Measurement failed outside of GP {}'.format(e))
-            self.task_dict['status'] = 'failure'
-            self.measurement_aborted = True
+                points.append(point)
+                used_points.append(point)
+            return {'x': points}
 
-        return None
+        if not self.gpcam_update_acquisition_model():
+            raise RuntimeError('Acquisition requires a real observation. Use a positive gpcam_init_dataset_size.')
+
+        if self.gp_discrete_points is not None:
+            input_set = self.gp_discrete_points
+        elif bounds is not None:
+            input_set = np.array(bounds)
+        else:
+            input_set = np.array([(axis[0], axis[-1]) for axis in self.axes])
+        return self.my_ae.ask(
+            input_set=input_set,
+            n=n,
+            method='global',
+            acquisition_function=self.acq_func,
+            info=True,
+        )
+
+    def gpcam_prediction(self, max_samplesize=500):
+        """
+        Predict the posterior mean and variance on the configured evaluation points.
+        Store the prediction arrays and sampled mutual information on this object.
+        :param max_samplesize: (int, default 500) Maximum number of evaluation points sampled for posterior variance
+                               and mutual information. Variance is interpolated when only a subset is sampled.
+
+        :return: no return value
+        """
+
+        def scale_up(dsgrid, dsvalues, usgrid):
+            """
+            Interpolates a (downscaled) discreate grid of values onto a denser (upscaled) grid
+            :param dsgrid: (np array) the discrete set of downscaled grid positions
+            :param dsvalues: (np array) the discrete set of downscaled grid values
+            :param usgrid:  (np array) the upscaled grid positions
+            :return: (np array) the upscaled grid values
+            """
+
+            dsgrid = np.asarray(dsgrid)
+            usgrid = np.asarray(usgrid)
+            n_dim = 1 if dsgrid.ndim == 1 else dsgrid.shape[1]
+
+            if n_dim == 1:
+                # one-dimensional grid
+                x = dsgrid.reshape(-1)
+                order = np.argsort(x)
+                x = x[order]
+                y = np.asarray(dsvalues)[order]
+                interp_var = interp1d(x, y, bounds_error=False, fill_value="extrapolate", kind="linear")
+                usvalues = interp_var(usgrid.reshape(-1))
+            else:
+                # multi-dimensional grid
+                interp_var = LinearNDInterpolator(dsgrid, dsvalues, fill_value=np.nan)
+                usvalues = interp_var(usgrid)
+
+            # replace and nan for grid positions outside the convex hull defined by the dsgrid points with nearest
+            # neighbor interpolation
+            if np.isnan(usvalues).any():
+                nn_interp = NearestNDInterpolator(dsgrid, dsvalues)
+                nan_mask = np.isnan(usvalues)
+                usvalues[nan_mask] = nn_interp(usgrid[nan_mask])
+
+            return usvalues
+
+        prediction_positions = self.gp_evaluation_points
+
+        # Use sparse prediction points for variance and mutual information
+        n = prediction_positions.shape[0]
+        sample_size = min(n, max_samplesize)
+        idx = np.random.choice(n, sample_size, replace=False)
+        sparse_positions = prediction_positions[idx]
+
+        self.prediction_gpcam = self.my_ae.posterior_mean(prediction_positions)["m(x)"]
+        # self.prediction_gpcam = mean.reshape(self.steplist)
+
+        # Variance is expensive to calculate above 2 dimensions and for many points. Use sparse samples
+        sparse_variance = self.my_ae.posterior_covariance(sparse_positions, variance_only=True,
+                                                          add_noise=False)["v(x)"]
+        if sample_size == n:
+            # Every candidate was evaluated, so only undo the sampling order.
+            # Interpolation is unnecessary and fails for valid discrete spaces
+            # containing a single point or collinear points in several dimensions.
+            self.prediction_var_gpcam = np.empty_like(sparse_variance)
+            self.prediction_var_gpcam[idx] = sparse_variance
+        else:
+            # Scale back up only when variance points were actually downsampled.
+            self.prediction_var_gpcam = scale_up(sparse_positions, sparse_variance, prediction_positions)
+        # self.prediction_var_gpcam = var.reshape(self.steplist)
+
+        mutual_information = self.my_ae.gp_mutual_information(sparse_positions)['mutual information']
+        self.mutual_information_gpcam = float(mutual_information)
+
+    def gpcam_train(self, method='mcmc'):
+        """
+        Train GP hyperparameters after nudging them inside their configured bounds.
+        :param method: (string, default "mcmc") Training method passed to gpCAM, such as "global", "local", or "mcmc".
+
+        :return: no return value
+        """
+        def _hyperparameters_inside_bounds(hyperparameters, bounds, rel_eps=1e-12):
+            """
+            Return hyperparameters safely inside finite bounds.
+
+            This avoids failures in optimizers that internally rescale parameters to
+            [0, 1] and then reject tiny floating-point excursions outside that range.
+            Values exactly on a finite lower or upper bound are nudged inward by a
+            small relative amount. Infinite bounds, if ever used, are left unchanged.
+            """
+            hyperparameters = np.asarray(hyperparameters, dtype=float)
+            bounds = np.asarray(bounds, dtype=float)
+
+            lower = bounds[:, 0]
+            upper = bounds[:, 1]
+            width = upper - lower
+
+            safe_lower = np.where(
+                np.isfinite(lower) & np.isfinite(width),
+                lower + rel_eps * width,
+                lower,
+            )
+            safe_upper = np.where(
+                np.isfinite(upper) & np.isfinite(width),
+                upper - rel_eps * width,
+                upper,
+            )
+
+            return np.minimum(np.maximum(hyperparameters, safe_lower), safe_upper)
+
+        # SciPy's differential_evolution rescales x0 into [0, 1] internally.
+        # If a hyperparameter sits exactly on a bound, floating-point roundoff can
+        # produce a tiny value such as -1e-16 after scaling, which SciPy treats as
+        # outside the bounds.  Therefore, nudge hyperparameters slightly inside the
+        # open interval before training instead of clipping exactly to the bounds.
+        self.my_ae.set_hyperparameters(
+            _hyperparameters_inside_bounds(self.my_ae.hyperparameters, self.hyper_bounds)
+        )
+        # print('New hyperparameters: ', self.my_ae.hyperparameters)
+        self.my_ae.train(
+            hyperparameter_bounds=self.hyper_bounds,
+            method=method,
+            max_iter=10000
+        )
+
+    def gridsearch_nearest_indices(self, position, tolerance=0.1):
+        """
+        Return the nearest grid point's index tuple, or None for no match.
+
+        Each coordinate must be within ``tolerance`` times the local axis
+        spacing of its nearest grid coordinate (inclusive). For nonuniform
+        axes, use the adjacent interval toward the supplied coordinate; beyond
+        an endpoint use its only adjacent interval. Singleton axes require an
+        exact match. Tolerance is a finite nonnegative fraction; zero is exact.
+        Equal-distance ties choose the lower coordinate. No Cartesian grid is
+        materialized, and returned indices refer to the original axis ordering.
+        Malformed positions/tolerances and invalid axes raise exceptions; all axes
+        are validated even when another coordinate has no match.
+        :param position: (array-like) One finite measured coordinate per grid axis.
+        :param tolerance: (float, default 0.1) Finite nonnegative fraction of local axis spacing allowed for matching.
+                          Zero requires an exact match; positions outside tolerance return None.
+
+        :return: (tuple of int or None) Nearest grid indices in the original axis ordering,
+                 or None when any coordinate has no match within tolerance.
+        """
+        position = np.asarray(position, dtype=float)
+        tolerance = float(tolerance)
+        if position.shape != (len(self.axes),) or not np.isfinite(position).all():
+            raise ValueError('Position must contain one finite coordinate per grid axis.')
+        if not np.isfinite(tolerance) or tolerance < 0:
+            raise ValueError('Grid tolerance must be a finite nonnegative fraction.')
+
+        indices = []
+        matched = True
+        for axis, value in zip(self.axes, position):
+            axis = np.asarray(axis, dtype=float)
+            if axis.ndim != 1 or axis.size == 0 or not np.isfinite(axis).all():
+                raise ValueError('Grid axes must be nonempty finite one-dimensional arrays.')
+            order = np.argsort(axis)
+            ordered = axis[order]
+            if np.any(np.diff(ordered) <= 0):
+                raise ValueError('Grid axis coordinates must be distinct.')
+            nearest = int(np.argmin(np.abs(ordered - value)))
+            distance = abs(ordered[nearest] - value)
+            if distance != 0:
+                if len(ordered) == 1:
+                    matched = False
+                    continue
+                neighbor = nearest + (1 if value > ordered[nearest] else -1)
+                neighbor = min(max(neighbor, 0), len(ordered) - 1)
+                if neighbor == nearest:
+                    neighbor = 1 if nearest == 0 else nearest - 1
+                spacing = abs(ordered[neighbor] - ordered[nearest])
+                limit = tolerance * spacing
+                # Allow arithmetic roundoff at the inclusive tolerance boundary,
+                # without introducing an absolute tolerance for very fine grids.
+                if distance > limit and not np.isclose(distance, limit, rtol=1e-12, atol=0):
+                    matched = False
+            indices.append(int(order[nearest]))
+        return tuple(indices) if matched else None
+
+    def gridsearch_record_observation(self, indices, value, variance, compatibility_sigma=2.):
+        """
+        Merge one independent reading into a grid cell; return whether retained.
+
+        Stored variance is the uncertainty of the weighted mean, not the spread
+        of individual readings. Its inverse already includes the weight of all
+        retained observations; multiplying again by n_iter would double-count.
+        Compatibility uses compatibility_sigma combined standard deviations.
+        An incompatible reading replaces a singleton, but is rejected once two
+        or more observations support the stored mean. Counts track only retained
+        observations. Callers own lookup, pending tasks, plotting, and saving.
+        :param indices: (tuple of int) Grid cell receiving the observation.
+        :param value: (float or scalar array) Finite measurement value.
+        :param variance: (float or scalar array) Finite nonnegative measurement variance; zero denotes an exact estimate.
+        :param compatibility_sigma: (float, default 2.0) Finite nonnegative compatibility threshold in combined standard deviations.
+
+        :return: (bool) True if the observation is retained, False if incompatible with a mean supported
+                 by at least two retained observations.
+        """
+        value = float(np.asarray(value).item())
+        variance = float(np.asarray(variance).item())
+        compatibility_sigma = float(compatibility_sigma)
+        if not math.isfinite(value) or not math.isfinite(variance) or variance < 0:
+            raise ValueError('Grid readings require a finite value and a finite nonnegative variance.')
+        if not math.isfinite(compatibility_sigma) or compatibility_sigma < 0:
+            raise ValueError('Compatibility threshold must be finite and nonnegative.')
+
+        count = float(self.n_iter[indices])
+        old_value = float(self.results[indices])
+        if not math.isfinite(count) or count < 0 or not count.is_integer():
+            raise ValueError('Grid observation count must be a nonnegative integer.')
+        if count == 0 or math.isnan(old_value):
+            mean, mean_variance, count = value, variance, 1
+        else:
+            old_variance = float(self.variances[indices])
+            if not math.isfinite(old_value) or not math.isfinite(old_variance) or old_variance < 0:
+                raise ValueError('Stored grid statistics must have finite values and nonnegative variance.')
+            threshold = compatibility_sigma * math.hypot(math.sqrt(old_variance), math.sqrt(variance))
+            compatible = abs(value - old_value) <= threshold
+            if not compatible:
+                if count > 1:
+                    logger.warning('Rejected incompatible grid reading at %s: value=%s, stored=%s, count=%s.',
+                                   indices, value, old_value, count)
+                    return False
+                logger.warning('Replaced incompatible singleton at %s: old=%s, new=%s.',
+                               indices, old_value, value)
+                mean, mean_variance, count = value, variance, 1
+            else:
+                # Zero variance denotes an exact value. Handle its infinite
+                # precision explicitly rather than dividing by zero.
+                if old_variance == 0:
+                    mean, mean_variance = old_value, 0.
+                elif variance == 0:
+                    mean, mean_variance = value, 0.
+                else:
+                    scale = min(old_variance, variance)
+                    old_weight, new_weight = scale / old_variance, scale / variance
+                    total_weight = old_weight + new_weight
+                    mean = (old_weight / total_weight) * old_value + (new_weight / total_weight) * value
+                    mean_variance = scale / total_weight
+                count += 1
+
+        self.results[indices] = mean
+        self.variances[indices] = mean_variance
+        self.n_iter[indices] = count
+        return True
+
+    def gridsearch_process_measurement(self, result):
+        """
+        Submit a grid worker record and warn on nonmatches without retirement.
+
+        Preserve measured coordinates/scalar handling. An overriding submission
+        adapter returning None owns issue handling (as ROADMAP does). Genuine
+        validation errors propagate; ordinary nonmatches log one warning here.
+        Print known trials' scalar measurements before submission/lookup; unknown
+        IDs and malformed scalar inputs produce no measurement stdout.
+        :param result: (dict) Completed result with a registered trial_id, position, value, and variance.
+
+        :return: no return value
+        """
+        if result['trial_id'] in self._in_flight:
+            y, v = np.asarray(result['value']).item(), np.asarray(result['variance']).item()
+            print('Collected measurement results x, y, v: {}, {}, {}'.format(
+                np.array([result['position']]), y, v))
+            print('\n')
+        outcome = self.submit_result(result['trial_id'], result.get('value'), result.get('variance'),
+                                     result=result)
+        if outcome is not None:
+            _, issue = outcome
+            if issue is not None:
+                if issue.code == 'invalid_grid_position':
+                    logger.warning('gridsearch_process_measurement: position %s not found in grid.',
+                                   result['position'])
+                elif issue.error is not None:
+                    raise issue.error

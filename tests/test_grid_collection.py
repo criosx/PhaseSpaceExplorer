@@ -82,16 +82,18 @@ class TestGridCollection(unittest.TestCase):
             self.assertEqual(gp.variances[1, 1], .5)
             self.assertEqual(gp.n_iter[1, 1], 3)
             self.assertEqual([item.itlabel for item in gp._in_flight.values()], ['pending'])
-            self.assertEqual(gp.task_dict['progress'], '66.67%')
+            self.assertEqual(gp.task_dict['progress'], '16.67%')
         self.assertEqual(self.effects.mock_calls, [
             call.results_io(), call.trials_in_flight_save_to_file(), call.plot_results(), call.results_io(), call.trials_in_flight_save_to_file(), call.plot_results()])
 
-    def test_direct_processing_propagates_lookup_failure_without_queue_or_save(self):
+    def test_direct_processing_warns_on_nonmatch_without_queue_or_save(self):
         gp = self.gp
         gp.measurement_results_queue = Mock()
 
-        with self.assertRaises(ValueError):
-            gp.gridsearch_process_measurement(self.result([1., .56]))
+        with self.assertLogs('pse.gp', level='WARNING') as logs:
+            self.assertIsNone(gp.gridsearch_process_measurement(self.result([1., .56])))
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn('not found in grid', logs.records[0].getMessage())
 
         gp.measurement_results_queue.get.assert_not_called()
         gp.measurement_results_queue.empty.assert_not_called()
@@ -127,9 +129,9 @@ class TestGridCollection(unittest.TestCase):
                 self.assertEqual([item.itlabel for item in gp._in_flight.values()], ['pending'])
                 self.assertIs(gp.measurement_results_queue.get_nowait(), later)
                 self.assertTrue(gp.measurement_results_queue.empty())
-                # Existing grid progress uses the completed cell's flat index,
-                # even when this is the only populated cell and more results wait.
-                self.assertEqual(gp.task_dict['progress'], '66.67%')
+                # One retained populated cell out of six contributes, independent
+                # of its flat index or further queued results.
+                self.assertEqual(gp.task_dict['progress'], '16.67%')
                 self.assertEqual(self.effects.mock_calls, [call.results_io(), call.trials_in_flight_save_to_file(), call.plot_results()])
 
     def test_repeated_measurement_is_weighted_and_increments_count_before_save(self):
@@ -143,7 +145,7 @@ class TestGridCollection(unittest.TestCase):
             self.assertAlmostEqual(gp.results[1, 2], 10. + 2. / 3.)
             self.assertAlmostEqual(gp.variances[1, 2], 1. / 6.)
             self.assertEqual(gp.n_iter[1, 2], 3)
-            self.assertEqual(gp.task_dict['progress'], '83.33%')
+            self.assertEqual(gp.task_dict['progress'], '16.67%')
 
         gp.results_io.side_effect = check_saved_state
 
@@ -169,15 +171,17 @@ class TestGridCollection(unittest.TestCase):
         self.assertEqual(gp.results[1, 1], 7.)
         self.assertEqual(gp.n_iter[1, 1], 2)
         self.assertEqual(gp._in_flight, {})
-        self.assertEqual(gp.task_dict['progress'], '66.67%')
+        self.assertEqual(gp.task_dict['progress'], '100.00%')
 
     def test_position_outside_tolerance_does_not_save(self):
         gp = self.gp
         gp._in_flight = {'pending': PendingTrial(np.array([1., .56]), 'pending')}
         gp.measurement_results_queue.put(self.result([1., .56]))
 
-        with self.assertRaises(ValueError):
-            gp.gridsearch_collect_measurement()
+        with self.assertLogs('pse.gp', level='WARNING') as logs:
+            self.assertIsNone(gp.gridsearch_collect_measurement())
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn('not found in grid', logs.records[0].getMessage())
 
         self.assertTrue(np.isnan(gp.results).all())
         self.assertTrue(np.isnan(gp.variances).all())

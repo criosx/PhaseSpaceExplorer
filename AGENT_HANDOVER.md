@@ -1,14 +1,14 @@
 # PhaseSpaceExplorer agent handover
 
-Updated: 2026-12-19. All repository paths below are relative to the project root.
-Current baseline: commit `c0ad696` (`splitting pse gpcam optimization loop into
-separate functions that can be reused`, 2026-12-18). The shared numerical helpers,
-registry/restart/lifecycle work, unified core scheduling, and all three selection
-alignment steps below are committed. At session start, tracked files were clean;
-`archive/README.md`, `archive/roadmap.py`, and `archive/test_roadmap_acquisition.py`
-were untracked. Preserve these archived files. Recheck status before making changes.
+Updated: 2026-12-20. All repository paths below are relative to the project root.
+Current baseline: commit `148910f` (`splitting pse gpcam optimization loop into
+separate functions that can be reused`). Earlier cleanup and phantom-threshold
+changes below are committed. Shared acquisition readiness and batch-only pending
+restoration, core cancellation/replay/progress, and shared result submission are in
+the working tree. Preserve staged and unstaged work. The `archive/` files remain untracked; preserve them and
+recheck git status before making changes.
 
-## Current state and continuation (2026-12-19)
+## Current state and continuation (2026-12-20)
 
 - Core `Gp` now owns the shared numerical operations, pending-trial registry,
   persistence, and point-selection policy. Passive ROADMAP delegates to these
@@ -21,21 +21,53 @@ were untracked. Preserve these archived files. Recheck status before making chan
   feasible/discrete candidates, and best-effort exclusions. Grid selection ranks
   eligible nonpending cells by lowest completed count, then cursor distance;
   it never falls back to duplicate or completed-cell suggestions.
-- Suggestions themselves do not register trials, advance cursors/counters,
-  insert placeholders, train, or persist. Core scheduling and passive requests
-  retain those responsibilities. The core scheduler processes queued results
-  first; passive requests do not invoke that scheduler or its acquisition
-  readiness transition.
+- Suggestions do not register trials, advance cursors/counters, dispatch, or
+  persist. GP acquisition now lazily prepares eligible unready models, including
+  pending restoration, training, and prediction. Shared observation recording
+  retires completed identities and applies model updates unless explicitly
+  deferred. Readiness is owned by the shared APIs, not the optimization loop.
+  Queue deferral now depends solely on an optional has_pending_results callback
+  in both paths; ROADMAP defaults to no callback and immediate updates.
+  High-level GP submission now shares completed-plus-pending iteration accounting
+  and records completed-observation progress before model updates in both paths.
+  Both attempt all nondeferred updates, subject to the initial-data threshold,
+  regardless of lifecycle flags/budget. Submission leaves lifecycle status
+  unchanged; update_model_per_result has been removed. Dispatch lifecycle and
+  budget controls remain with the scheduler.
+- Shared high-level `Gp.submit_result()` now owns result acceptance, progress,
+  numerical updates, ordered completed/pending saves, and plotting. GP and grid
+  share one progress call after recording/retirement and one ordered save stage;
+  GP model/outputs precede saves, and grid plotting follows them. Core worker
+  processors delegate with complete records. ROADMAP retains a locking/logging
+  adapter, using shared delayed retirement/error outcomes and core unknown-ID
+  warnings; training
+  cadence remains a policy hook and broker-facing logging remains in ROADMAP. Pending-only persistence and explicit
+  finalization have not yet been migrated into core operations.
+- Core submission now returns `(accepted, issue)` with a structured SubmissionIssue
+  code/original exception, rather than invoking inherited error-logging handlers.
+  GP update issues return after observation/pending saves; core processors raise
+  the original error and ROADMAP logs it, retaining its public None return.
+  Ordinary grid nonmatches return accepted=False with an issue, retain pending
+  trials, and skip progress/saves/plots. gridsearch_nearest_indices() returns
+  None for no match; malformed positions/configuration still raise through both
+  submission and selection. Nonmatch issues carry no exception; core grid
+  processors and ROADMAP each log one warning and allow corrected submissions. raise_update_errors has been removed. Unknown/finished trial
+  warnings now come once from pse.gp in both paths; warn_unknown_trial and the
+  duplicate ROADMAP warning branch have been removed.
+  Measurement stdout belongs to gridsearch_process_measurement(), before
+  submission/lookup; both submission APIs are quiet and have no verbose flag.
+  GP worker processing remains quiet. Logger/backend messages are unchanged.
 - Passive `request_point()` returns `None` for an empty selection. The broker
   logs this normally and emits no suggestion, retry, or shutdown. Completion
   and temporary pending-work blocking remain indistinguishable at this API;
   structured outcomes and a broker protocol change are explicitly deferred.
   The proposed repeated-grid-suggestion flag was canceled and is not present.
-- Remaining discussion: agree on progress semantics before sharing progress
-  reporting. Retaining ROADMAP's original pre-filter candidate set remains
+- Progress semantics are now shared in core: completed GP observations and
+  retained grid readings capped at miniter per cell. Incremental grid accounting
+  remains deferred. Retaining ROADMAP's original pre-filter candidate set remains
   deferred, as do historical issues 3 (hardware lifecycle) and 6 (large grids).
   The subsequent grid-loop, initial-sampler, output-diagnostics, and hardware
-  preparation cleanups are recorded below; no further integration step has been selected.
+  preparation cleanups are recorded below. Shared acquisition readiness is now implemented.
 - This session reviewed the committed integration, refreshed the handover,
   folded the grid scheduler into its optimization-loop entry point, simplified
   the initial sampler's retry policy, inlined output diagnostics, and folded
@@ -229,9 +261,8 @@ an independently bounded plotting grid. This was a proposal, not approved work.
 
 ## Validation and environment
 
-Latest validation on 2026-12-19 after the cleanups, core initial-phase restart
-fix, and ROADMAP phantom-threshold alignment below, on top of `c0ad696`:
-**all 317 active tests passed**
+Latest validation on 2026-12-20 after shared result submission, scalar extraction,
+structured outcomes, and explicit verbosity: **all 372 active tests passed**
 using the phasespace environment and the command below. This confirms the
 committed shared selection, core scheduling, passive service, registry/restart,
 and lifecycle regression suite. Optional transports are mocked where required;
@@ -1435,6 +1466,1058 @@ Planning constraints identified during code review:
 
 No production or test changes were made for this planning review. The latest
 runtime validation remains the preceding 317-test passing suite.
+
+## Latest implementation: shared acquisition readiness (2026-12-19)
+
+- Implemented the user's approved plan. `gpcam_acquisition_eligible()` checks
+  nonempty real data against the initial quota; `gpcam_is_acquisition_ready()`
+  additionally checks model availability and successful preparation. Both are
+  side-effect-free. The retained success flag is still invalidated by full model
+  reconstruction/empty refresh/replacement, and retained across pause/resume.
+- `gpcam_update_acquisition_model()` centralizes real-data refresh, pending restoration,
+  training, prediction, and success marking. Preparation retries reconstruct from
+  real data so pending placeholders cannot accumulate. Core restores in batches;
+  passive restoration stays sequential through a class policy. Training/prediction
+  failures leave readiness false. Preparation does not register, save, or advance
+  counters; ordinary data refreshes retain the established acquisition phase.
+- `gpcam_ask_points()` retains random initial sampling below quota, lazily prepares
+  eligible unready models (including restart/replacement), and then calls gpCAM.
+  Ready asks do not retrain. Empty zero-quota asks raise without model prediction.
+  Ask is no longer strictly read-only; READMEs and method docs explain this.
+- `gpcam_record_observation(result, defer_updates=False)` records real data,
+  refreshes the model, retires the completed trial, then invokes the virtual
+  `gpcam_update_after_observation()` policy hook. The completed point cannot be
+  reintroduced as its own phantom. A post-record training failure must be retried
+  via preparation/ask, not by appending the observation again.
+- Core processing explicitly defers recording's model updates until bookkeeping
+  and the queue callback have run. It retains global-interval deferral, saves for
+  initial-phase results, deferred saves for already-acquiring results, and paused/
+  cancelled/completed-run transition suppression. First eligible core updates
+  globally train/predict without duplicate cadence training; established updates
+  retain global/local cadence and output order. Removed `gpcam_initialized` from
+  collector/processor APIs and removed readiness transition logic from the loop.
+  The scheduler retains phase-based batch sizing and dispatch-local training; it
+  returns to collection if a result arrives during a lazy preparation/ask.
+- Passive submission records with updates deferred, then invokes the same hook
+  under its existing status/try/except/save boundary. Its override keeps the
+  existing per-result global/local choice (including a local threshold-crossing
+  update when appropriate), sequential phantoms, and diagnostics/plot refresh.
+  Retrain now uses shared preparation for global training/prediction and keeps
+  its separate plot-only output path without adding diagnostics. Requests/context
+  use shared readiness rather than duplicating threshold logic. Frank's threshold
+  explanation remains next to the passive phantom guard.
+- Added seven direct-service regressions covering threshold/cadence for both
+  classes, lazy restart asks without registration/count changes, failed training
+  retry without duplicate observations, ROADMAP save-on-error/recovery, deferred
+  recording and pure queries, replacement below quota, and empty zero quota.
+  Updated prior fixtures to represent an established model through object state
+  instead of the removed phase argument. Existing queue/cadence/error tests pass.
+- Validation: all 324 active tests pass in the phasespace environment;
+  `git diff --check` is clean. Tests use real GP model updates with mocked training
+  and external transport/hardware. No live broker or hardware was tested.
+
+## Latest clarification: transition return and first outputs (2026-12-19)
+
+- Added a comment explaining the early return in core
+  `gpcam_update_after_observation()`: acquisition preparation has already restored
+  pending placeholders, globally trained, and predicted, so falling through would
+  repeat restoration/training. No runtime behavior changed.
+- The user also asked whether the first transition should record diagnostics and
+  plot. Recommendation: use `outputs=True` for the observation-driven transition
+  to provide outputs for the newly ready model without another prediction/train.
+  Keep lazy preparation from an ask prediction-only unless that contract is also
+  intentionally changed. This output behavior change is not implemented yet.
+- `git diff --check` passed. Tests were not rerun for this comment-only change;
+  the previous validation remains 324 passing tests. Preserve the user's local
+  method reordering in `pse/gp.py`.
+
+## Latest implementation: batch restoration for both callers (2026-12-19)
+
+- At the user's request, removed the `sequential` argument from
+  `gpcam_update_acquisition_model()` and the `_gpcam_sequential_pending` class settings.
+  Shared preparation always computes all pending means before one append.
+  Passive initialization, cancellation, and replay also now restore in one batch.
+  `_phantom_tell()` accepts a single point or batch, retains Frank's real-data
+  threshold guard, and delegates shape normalization to the core helper.
+  Training cadence, readiness, queue deferral, and output policies are unchanged.
+- Updated pending/restoration tests for one posterior-mean evaluation and one
+  phantom append, preserving registration/count differences. Added a real-gpCAM
+  regression for both classes checking that stored phantom values equal means
+  computed before any phantom is appended. Updated both READMEs and method docs.
+- Correction to the preceding discussion: sequential and batch restoration are
+  equivalent only with a fixed prior mean as well as fixed hyperparameters.
+  The installed fvGP default mean uses the dataset average, including phantoms.
+  A temporary numerical comparison with real observations 3 and 7 and pending
+  points .1, .2, .6 found a maximum mean difference about .2893 at three probe
+  points. Source inspection confirmed `_default_mean_function` uses mean(y_data).
+  Therefore this is an intentional policy alignment that can change ROADMAP
+  suggestions, not merely a performance change. The user was informed during
+  implementation; no changes to backend mean functions were made.
+- Validation: all 325 active tests pass; `git diff --check` is clean. No sequential
+  restoration switch remains in active code. No live broker or hardware tested.
+  Earlier entries describing sequential restoration are historical. Preserve
+  the user's local method ordering and other work already in the working tree.
+
+## Latest implementation: first observation-driven readiness outputs (2026-12-19)
+
+- At the user's request, the first eligible core observation update now invokes
+  `gpcam_update_acquisition_model(outputs=True, refresh_data=False)`: one global train,
+  followed by prediction, last-row diagnostics, and plotting in that order. The
+  early return still prevents duplicate restoration/training/output work.
+  Passive observation updates already requested outputs and are unchanged.
+- Lazy preparation during asks retains the default `outputs=False`, including
+  retry after a failed observation-driven preparation. Core queue deferral,
+  pause/completion transition suppression, and subsequent training cadence remain.
+- Extended direct transition tests to assert prediction/plot/diagnostic presence
+  for both classes and lazy restart asks to assert no plotting/new diagnostic
+  columns. Added first-transition order/fresh-diagnostics coverage and a plot-error
+  regression: readiness stays false, the observation remains recorded/retired,
+  and a subsequent prediction-only ask can recover without duplicating it.
+- Updated method documentation and README. Validation: all 327 active tests pass;
+  `git diff --check` is clean. No live broker or hardware tested. Earlier entries
+  describing prediction-only observation transitions are superseded by this change.
+
+## Latest cleanup: unified core observation-update preparation (2026-12-19)
+
+- At the user's request, `gpcam_update_after_observation()` now selects the
+  training method then calls `gpcam_update_acquisition_model()` once for both the
+  first transition and established updates. First transition, due intervals,
+  and remembered deferred work use global training; other updates use local.
+  `outputs=True`, `force=True`, and `refresh_data=False` preserve one pending
+  batch, one train, and prediction/diagnostics/plot order without a second real
+  data reload. Removed the duplicate restoration/training/output path and its
+  now-obsolete early-return comment. Lazy asks are unchanged.
+- Preserved deferred-global failure semantics with an optional
+  `clear_skipped_training=False` preparation argument. Established global updates
+  request clearing immediately after successful training, before outputs; failed
+  training retains the flag. First-transition updates clear after all outputs
+  succeed, as before. Passive and lazy preparation leave that core flag alone.
+- Added cadence coverage for transition/local/due-global/deferred-global cases,
+  checking one preparation/phantom/train/prediction/plot pass, plus transition
+  output-failure/retry flag coverage. Existing stage-failure and queue tests pass.
+  Updated four stale test references to the user's local renamed
+  `gpcam_phantom_tell()` (factory/resume, loop-control, and passive selection).
+  Preserve that rename and the local method ordering; no compatibility alias
+  was added for `gpcam_add_pending_observations()`.
+- README and method documentation updated. Validation: all 329 active tests
+  pass; `git diff --check` is clean. No live broker or hardware tested.
+
+## Latest cleanup: inherited passive observation update (2026-12-19)
+
+- At the user's request, removed the passive override of
+  `gpcam_update_after_observation()`. Both classes now use the same implementation
+  for eligibility, one preparation call, pending restoration, training, outputs,
+  and readiness. A side-effect-free `gpcam_observation_training_policy(ready)`
+  hook returns the training method and whether to manage core deferred-global state.
+- Core's default hook retains global training for an unready model, due cadence,
+  or remembered deferred work; otherwise local. Its deferred flag still clears
+  at the same successful-training/output boundaries as before. The passive hook
+  selects global only when count is divisible by `train_global_every or 1`, else
+  local, regardless of readiness or core deferral. It neither reads nor clears
+  `skipped_global_training`. Zero/None interval fallback is retained.
+- Passive submission's lock, status transitions, try/except/finally, and save
+  ordering remain unchanged. Model errors propagate through the shared update
+  into that existing log-and-save boundary; direct core callers still propagate.
+- Added inheritance/cadence coverage for first and established passive updates,
+  local/global counts, zero/None intervals, and ignored/preserved core flags.
+  Existing stage-failure, save-on-error, queue, and core cadence tests pass.
+  Updated both READMEs and docstrings.
+- Validation: all 330 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Older entries describing a passive override of
+  the update operation are superseded by the narrower training-policy hook.
+
+## Latest cleanup: acquisition-model update naming (2026-12-19)
+
+- At the user's request, renamed the shared preparation helper to
+  `gpcam_update_acquisition_model()`. Updated the definition, core observation
+  update and lazy ask callers, passive retraining, mock targets/direct test calls,
+  both READMEs, and handover references. No compatibility alias was added.
+- Preserved arguments/defaults, idempotent reuse unless forced, readiness,
+  training/output order, and failure behavior. Updated the docstring to describe
+  ongoing updates as well as first preparation. Before this docstring change,
+  reverse-renaming reproduced every changed file's task-start text exactly.
+- Validation: all 330 active tests pass; `git diff --check` is clean. No old
+  helper-name references remain in active code, tests, or documentation. No
+  live broker or hardware tested. Existing unrelated working-tree edits remain.
+
+## Latest cleanup: shared core phantom guard (2026-12-19)
+
+- At the user's request, moved the passive wrapper's initial-data guard into
+  `Gp.gpcam_phantom_tell()` and removed `PSEPointService._phantom_tell()`.
+  All ROADMAP call sites now use the inherited core method. Preserved Frank's
+  explanatory comment beside the guard, now in core. Phantom insertion requires
+  nonempty real observations meeting `gpcam_init_dataset_size`; zero quota still
+  requires one real observation. Pending counts and readiness flags do not bypass
+  this rule. Batch shape normalization, variance, and model append remain unchanged.
+- Direct core calls now also enforce the threshold, so positive-placeholder
+  fixtures explicitly satisfy their quota. Shape/empty-input tests use eligible
+  real streams, and expanded boundary tests exercise both classes, inherited
+  method identity, and wrapper removal. Passive restart/replay/cancel tests now
+  spy on the real guarded core operation and continue checking no posterior calls.
+- Updated both READMEs and the core method docstring. No changes to training
+  cadence, queue deferral, readiness, or error/persistence orchestration.
+- Validation: all 330 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Historical wrapper references below/above are not
+  current API instructions. Preserve the user's other local edits.
+
+## Latest cleanup: initialize delegates phantom eligibility (2026-12-19)
+
+- At the user's request, removed the repeated real-data/quota check from core
+  `Gp.initialize()`. When pending trials exist, initialization passes their
+  positions to `gpcam_phantom_tell()` and relies on its shared eligibility guard.
+  Retained the pending-work check, initialization idempotence, scheduled-count
+  bookkeeping, model construction, and pending snapshot finalization.
+- Updated pending-only and real-file restart regressions to spy on the actual
+  guarded helper. They assert one delegated batch across repeated initialize()
+  calls while verifying no posterior/prediction/training or placeholder model
+  data for insufficient observations, including empty zero-quota recovery.
+  Existing eligible initialization and restoration/retry tests still pass.
+- Validation: all 330 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. No change to the initial-data threshold or other
+  production methods.
+
+## Latest cleanup: initialize delegates empty pending batches (2026-12-19)
+
+- At the user's request, removed core initialize()'s remaining pending-work
+  check. GP initialization always passes the pending positions list, including
+  an empty list, to `gpcam_phantom_tell()`. That helper remains responsible for
+  initial-data eligibility and empty-input handling. Grid initialization and
+  repeated-initialization guards, counters, and pending snapshot handling remain.
+- Added an empty-pending initialization regression for both core and passive
+  classes, covering empty real data with zero/nonzero quota and eligible real
+  data. It verifies one delegated empty batch across repeated initialization,
+  without posterior/tell/training calls or changes to registrations/data/counts.
+- The full suite exposed stale test calls after the user's local rename from
+  passive `retrain()` to `replace_data_and_retrain()`. Updated those test call
+  sites in dataset, passive-selection, and registry tests, preserving the renamed
+  implementation and broker dispatch. No production changes beyond initialize().
+- Validation: all 331 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Earlier entries retaining a pending-work check in
+  initialize() are superseded by this cleanup.
+
+## Latest cleanup: acquisition update delegates empty batches (2026-12-19)
+
+- At the user's request, removed the `if points` check in
+  `gpcam_update_acquisition_model()`. Eligible updates always delegate the filtered
+  pending positions, including an empty list, to `gpcam_phantom_tell()`. Its shared
+  empty-input guard avoids phantom posterior/tell work. Eligibility and ready-model
+  reuse guards, observation filtering, training cadence, and output behavior remain.
+- Added a regression for core and passive instances, with/without real-data
+  refresh and with prediction-only/full outputs. It checks exactly one empty-batch
+  delegation and training/prediction pass, no phantom mean/append, unchanged
+  registrations/data/counts, and idempotent reuse on a second update call.
+- Validation: all 332 active tests pass; `git diff --check` is clean. No other
+  production methods changed; no live broker or hardware tested.
+
+## Latest cleanup: observation update delegates eligibility (2026-12-19)
+
+- At the user's request, removed the eligibility check from
+  `gpcam_update_after_observation()`. It now delegates unconditionally with
+  `method=None, outputs=True, force=True, refresh_data=False` and still returns
+  None. Eligibility, policy selection, training, and deferred-flag bookkeeping
+  now reside in `gpcam_update_acquisition_model()`.
+- `method=None` selects `gpcam_observation_training_policy()` only after the
+  eligibility and idempotent-reuse checks. Explicit methods/default global retain
+  their existing behavior for lazy asks/retraining. This avoids evaluating modulo
+  cadence or clearing deferred flags when the model is ineligible. Core first-
+  transition versus established-update flag timing remains unchanged; passive
+  cadence still ignores/preserves the core flag. Training/output error paths and
+  queue deferral remain covered by the existing regressions.
+- Updated cadence delegation expectations and added a regression for both
+  classes with empty zero/nonzero quota and below-quota real data. It verifies
+  delegation with no policy/model/phantom/training/output work, preserving pending
+  IDs, real data, iteration count, model identity, and flags even with stale
+  readiness and a zero training interval. Updated method docs and README.
+- Validation: all 333 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Earlier descriptions of eligibility/cadence selection
+  in the observation wrapper are superseded by this shared-helper delegation.
+
+## Latest cleanup: fold observation-update wrapper into callers (2026-12-19)
+
+- At the user's request, removed `Gp.gpcam_update_after_observation()`. Its three
+  production call sites (direct observation recording, deferred core processing,
+  and passive submission) now call `gpcam_update_acquisition_model()` directly
+  with `method=None, outputs=True, force=True, refresh_data=False`. Caller return
+  behavior is unchanged; the model helper's boolean is not returned by recording
+  or submission. No compatibility wrapper was retained.
+- Kept core deferral/interruption/budget gates and ROADMAP's existing
+  status/try/except/finally/save boundary in place. Shared eligibility, cadence
+  selection, deferred-flag handling, and training/output order remain unchanged.
+  Explicit-method lazy asks and dataset retraining are unchanged.
+- Updated tests to invoke the model helper with the observation-policy arguments,
+  assert the removed wrapper is absent, and check ineligible helper calls return
+  False. Existing direct recording, core queue/cadence, and passive save-on-error
+  regressions continue exercising the real caller paths. Updated method docs
+  and both READMEs to describe direct model updates instead of the wrapper.
+- Validation: all 333 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Historical references to the removed method are
+  superseded by this entry; preserve the user's other working-tree edits.
+
+## Latest cleanup: passive submission delegates update eligibility (2026-12-19)
+
+- At the user's request, removed the eligibility check from passive GP
+  `submit_result()`. After recording, it always invokes the shared acquisition
+  updater with the same observation-policy arguments inside the existing
+  training/output exception boundary. The helper determines whether work is needed.
+- Preserved error logging, progress, real-observation/pending saves, and running
+  status after successful eligible updates or caught update failures. When the
+  helper returns False for insufficient data, finally restores the prior status
+  instead of inadvertently changing a paused/ineligible service to running.
+  Locking, trial completion, and the grid path remain unchanged.
+- Added below-quota running/paused submission coverage for unconditional
+  delegation, no cadence/phantom/training/output calls, no failure logging, both
+  saves, retained pending identity, real-only model data, and preserved status,
+  pause state, and deferred-global flag. Existing eligible cadence and all
+  training/output-error save-on-error regressions still pass. Updated docstring.
+- Validation: all 334 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Preserve the user's other local working-tree edits.
+
+## Latest cleanup: passive replacement delegates update eligibility (2026-12-19)
+
+- At the user's request, removed the eligibility check from
+  `PSEPointService.replace_data_and_retrain()`. After replacing real data and
+  restoring pending registrations, always call the shared updater with
+  `force=True, refresh_data=False`, retaining default global training and
+  prediction-only outputs. Plot only when that call returns True, so ineligible
+  replacements still perform no plotting or diagnostics.
+- Kept the grid no-op guard, lock, dataset-reload failure propagation, pending
+  identity retention, training/output exception logging, and save order. As in
+  submit_result(), False restores the prior status; successful updates or caught
+  model/output failures retain the existing running status outcome.
+- Expanded small/empty replacement tests for running and paused services. They
+  assert unconditional delegation, preserved status/pause, no failure logging,
+  no training/prediction/plotting, retained pending trials and real observations,
+  and both saves. Existing eligible global-training/order, error-at-each-stage,
+  grid no-op, reload-failure, and late-result regressions pass. Updated docstring.
+- Validation: all 334 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. No other production methods changed in this task.
+
+## Latest review: simplifying passive dataset replacement (2026-12-19)
+
+The user requested analysis of `replace_data_and_retrain()`. No implementation
+changes were made; findings are recommendations, not approved changes:
+
+- Remove the redundant pending-registry copy/reassignment. Core
+  `gpcam_replace_dataset()` and its model refresh do not modify `_in_flight`, and
+  the service lock already excludes concurrent service operations. The snapshot
+  currently replaces the live dictionary after success; it is not rollback for
+  replacement errors. Logging can use len(self._in_flight). Add registry identity
+  checks across nonempty/empty replacements and failures if implemented.
+- `force=True` is redundant under the current replacement contract: replacement
+  unconditionally invalidates `_acquisition_ready`, so the normal updater cannot
+  take its already-ready shortcut. Removing that argument preserves required
+  global training. Keep `refresh_data=False` to avoid reloading real data twice.
+- Retain the explicit plot step for behavior-preserving cleanup. Using
+  `outputs=True` would also record diagnostics, which replacement deliberately
+  omits; it would additionally leave readiness false on plot failure, whereas
+  the current separate plot runs after readiness has been established. This
+  unification requires a separately agreed behavior change.
+- Locking, grid no-op, status restoration, exception logging, and write ordering
+  remain adapter responsibilities. Dataset replacement errors currently propagate
+  outside the training/output catch and are not rolled back; preserve this boundary.
+  Core already owns all numerical replacement/update operations, so a new core
+  wrapper around those two calls offers little benefit. Combining duplicated
+  service status/error orchestration with submit_result would be a distinct
+  adapter refactor complicated by the different output policies.
+
+Recommendation: remove the registry snapshot and optionally redundant force
+argument first; defer output-policy unification. Static code/test review only;
+tests were not rerun. Last runtime validation remains 334 passing tests.
+
+## Latest cleanup: remove redundant replacement state handling (2026-12-19)
+
+- At the user's request, removed the `_in_flight` copy/reassignment from
+  passive `replace_data_and_retrain()`. Core replacement already leaves pending
+  registrations intact under the service lock. The original registry dictionary
+  and its PendingTrial records now retain their identity; logging uses the live
+  registry count.
+- Removed redundant `force=True` from the subsequent model-update call. Dataset
+  replacement invalidates readiness, so the normal updater still restores pending
+  phantoms, globally trains, and predicts. Kept `refresh_data=False`, the separate
+  conditional plot call (no added diagnostics), status restoration, error boundary,
+  and persistence order unchanged.
+- Extended eligible replacement tests to begin with acquisition readiness true,
+  assert the update call omits force, confirm global training still occurs once,
+  and verify registry/record identity. Small/empty and running/paused replacement
+  tests also check live registry identity, as do training/output and reload-error
+  regressions. Existing no-op, no-extra-reload, plot-order, and save tests pass.
+- Validation: all 334 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. The preceding review's first two recommendations
+  are complete; output-policy unification remains unimplemented.
+
+## Latest review: moving trial cancellation into core (2026-12-19)
+
+The user asked whether passive `cancel_trial()` belongs in core. Review only;
+no implementation changes were made.
+
+- The domain operation is reusable: retire the registered identity, refresh real
+  GP data to remove its phantom, and restore remaining pending placeholders via
+  the shared guarded batch helper. Grid cancellation only retires the identity.
+  Unknown/finished IDs remain idempotent no-ops; no observations are recorded.
+- Recommended split: a core cancel operation returns the retired record or a
+  success indicator; the passive wrapper retains its lock, logs, and pending
+  snapshot save. Keep `complete_trial()` as the lower-level identity-only helper.
+- Do not implement cancellation via `gpcam_update_acquisition_model()`: that would
+  add training/prediction/output work that cancellation currently does not perform.
+  The current cancel docstring is misleading: it does refresh GP data, but does
+  not retrain or update prediction/plot outputs.
+- Address iteration accounting explicitly: model refresh resets `gp_iteration`
+  to completed observations, while the core scheduler counts pending work too.
+  Blindly moving the passive body would lose that pending count in core. Agree
+  whether cancelled dispatches consume the total trial budget before wiring the
+  new API into active scheduling; passive counters have no scheduling role.
+- Cancellation retires a registration, not a physical experiment or worker thread.
+  Late results are ignored once retired. Do not introduce active worker/hardware
+  cancellation under this extraction; ownership/joining remains deferred issue 3.
+- Suggested tests: unknown/repeated IDs; same-position trials; GP/grid behavior;
+  removal of only the cancelled phantom; threshold/empty-data guards; remaining
+  pending accounting; unchanged training/readiness behavior; late results; and
+  passive locking/persistence/error propagation.
+
+Last runtime validation remains 334 passing tests; no suite rerun for this review.
+
+## Latest implementation: core logical trial cancellation (2026-12-19)
+
+- At the user's request, added `Gp.cancel_trial(trial_id)`, returning the retired
+  PendingTrial or None for unknown/finished IDs. It uses complete_trial(), refreshes
+  existing GP model data, and restores remaining pending phantoms through the
+  guarded batch helper. Grid cancellation only retires the registration and leaves
+  observations/counts/cursor untouched. Before model initialization, GP cancellation
+  retires/counts without constructing a model. It neither trains nor refreshes
+  prediction/plot outputs, and preserves current hyperparameters/readiness where
+  the ordinary real-data refresh does so.
+- User decision: cancelled trials do not consume the budget. After GP cancellation,
+  `gp_iteration` is real observation count plus remaining pending registrations,
+  including when refresh raises. Unknown/repeated cancellations change nothing.
+  Late results are ignored through existing registered-ID checks. Worker threads,
+  physical experiments, and hardware lifecycle are unchanged; cancellation is a
+  logical registry/model operation, with synchronization owned by callers.
+- Passive cancel_trial() remains a lock/log/save adapter around super().cancel_trial().
+  Unknown IDs log and do not save; successful cancellations save the pending
+  snapshot. Model/save errors propagate without rollback, retaining the previous
+  ordering (retirement precedes model refresh; model failure skips the save).
+  Core cancellation does not persist or change overall pause/cancel lifecycle flags.
+- Added seven regressions covering same-position independent trials, model/registry
+  identity and hyperparameters, below-quota/empty-zero-quota guards, grid cells and
+  cursor, cancellation before initialization, passive lock/log/persistence ordering,
+  model-error accounting/propagation, and replacement dispatch within the total
+  budget while a late cancelled result is ignored. Existing broker tests pass.
+- Updated core/passive READMEs, docstrings, and handover. Validation: all 341 active
+  tests pass; `git diff --check` is clean. Tests use real GP data updates with
+  mocked training/dispatch; no live broker or physical hardware was tested.
+
+## Latest implementation: core pending-trial replay (2026-12-19)
+
+- At the user's request, added `Gp.notify_in_flight(trial_id, params)`. Core maps
+  optimized parameter names to a position, delegates validation/idempotence to
+  register_trial(), refreshes existing GP data, and restores remaining eligible
+  phantoms in a batch. Matching replay preserves the PendingTrial object and label;
+  conflicts, missing/nonfinite coordinates, observed IDs, and retired IDs reject.
+- GP accounting becomes completed observations plus pending registrations after
+  success or a model-refresh error. Replay does not double-count; a raw object can
+  register/count without constructing a model, then initialize normally. Grid
+  observations/counts/cursor and incidental GP counter remain unchanged. No asking,
+  training, prediction/plot outputs, persistence, or worker/hardware operation is
+  introduced into the core method. Callers own synchronization and saves.
+- ROADMAP retains its thin notify wrapper: acquire the service lock, call super(),
+  log success, and save the pending snapshot, including idempotent replay. Errors
+  propagate with the original order: registration can remain after model failure,
+  and that failure skips logging/saving. A matching replay can retry the refresh.
+- Added seven regressions for real-model replay/phantom deduplication and preserved
+  hyperparameters/readiness; replay before initialization; empty/below-quota guards;
+  GP/grid accounting; malformed/conflicting/finished identity rejection; passive
+  lock/log/save order; and model-error registration/accounting with idempotent retry.
+  Existing broker/restart/replay tests also pass.
+- Updated core/passive READMEs, method docs, and handover. Validation: all 348 active
+  tests pass; `git diff --check` is clean. No live broker or physical hardware
+  tested. Preserve all other working-tree changes and method ordering.
+
+## Latest review: shared progress recording (2026-12-19)
+
+The user asked whether passive submit_result() can record progress more efficiently
+through core. Analysis only; no implementation changes were made.
+
+- GP progress is already O(1): completed stream length / gpcam_iterations. Passive
+  clamps at 100% and protects a zero target; core currently does neither. Sharing
+  calculation/formatting is chiefly consistency and code simplification.
+- Passive grid progress scans the entire results array for populated cells on
+  every result (O(grid size)); it ignores miniter. Core grid progress uses the
+  completed cell's flattened traversal index, which is not completion fraction
+  under prioritized/repeated grid scheduling and may move backwards.
+- Agree on grid meaning before sharing semantics, as previously deferred. Choices:
+  populated-cell coverage (existing passive behavior), fraction of cells satisfying
+  miniter, or fraction of required retained readings (capped per cell at miniter).
+  The last option exposes repeat progress; pending work still controls actual
+  optimizer completion independently of a displayed percentage.
+- A small core progress helper called at existing caller update points can share
+  calculation/status formatting without moving queue/error/save timing. Moving
+  updates directly into numerical recorders would also change when status is
+  visible relative to training/errors, and should be intentional.
+- Removing the grid scan requires incremental accounting updated by the core
+  grid observation aggregator and initialized from fresh/loaded grids. A helper
+  that simply rescans only moves work; it does not reduce its complexity. Account
+  for aggregation rejection/replacement and legacy restored counts if this is
+  implemented; do not base completion on dispatched or pending counts.
+
+Suggested sequence: agree on metric, introduce shared core progress recording,
+then optimize grid accounting if warranted. Last runtime validation remains 348
+passing tests; this review did not rerun the suite.
+
+## Latest implementation: shared progress recording (2026-12-19)
+
+- The user agreed progress semantics and authorized shared core recording, with
+  update timing preserved and incremental optimization deferred. Added
+  `Gp.record_progress()`: GP uses real observation count / gpcam_iterations;
+  grid sums retained n_iter capped per populated cell at miniter and divides by
+  total required readings. Missing results contribute zero. Percentages are
+  formatted to two decimals and clamped to 0–100. Safe nonpositive-target fallback
+  uses a denominator/required-per-cell minimum of one; pending work is excluded.
+- Replaced all four caller calculations at their original points: core GP after
+  recording/bookkeeping and before queue deferral/training; core grid after
+  aggregation/retirement and before saves/plot; passive GP after its training/error
+  boundary and before saves; passive grid after aggregation/retirement and before
+  saves/plot. No automatic progress updates were added to low-level numerical
+  recorders, initialization, dataset replacement, cancellation, or replay.
+- Grid recording scans arrays without a cache. Passive grid logging now reports
+  the recorded progress instead of rescanning for a separate populated-cell count.
+  Progress does not determine lifecycle completion; 100% with pending work still
+  requires result handling. GP count lookup remains O(1).
+- Updated old traversal-index grid progress assertions to retained-reading
+  fractions. Added six shared-metric regressions covering both classes, capped
+  counts, pending exclusion, GP zero-target handling, missing grid values, direct
+  array changes/no incremental state, loaded counts, training-error timing,
+  aggregation-before-save/plot timing, and rejected/duplicate result handling.
+  Existing core queue/cadence and passive error/save tests also pass.
+- Updated both READMEs and method docs. Validation: all 354 active tests pass;
+  `git diff --check` is clean. No live broker or physical hardware tested. The
+  earlier progress-semantics discussion and historical traversal/population-only
+  metrics are superseded; incremental accounting remains unimplemented.
+
+## Latest architecture review: core-owned persistence and plots (2026-12-19)
+
+The user asked whether core point-service operations can autonomously persist
+completed/pending changes and plot, reducing passive and loop orchestration.
+Analysis only; no implementation was authorized or performed in this review.
+
+- Direction is sound at high-level operation boundaries (request/reservation,
+  submit result, replacement, cancellation, replay, explicit flush/finalization).
+  Do not add automatic writes to register_trial()/complete_trial()/grid aggregation
+  individually: these are intermediate parts of larger operations. Worker-start
+  failure rolls registration back, so saving immediately in register_trial() could
+  persist an unowned trial. Completion must be saved with accepted observations.
+- Core already does most result I/O in gpcam_process_measurement() and
+  gridsearch_process_measurement(), outside the optimization loops. Remaining loop
+  concerns include pending-file deletion, and GP post-dispatch phantom/local train;
+  work_on_iteration() saves pending state after successful worker start.
+- Current policies to preserve/explicitly decide: core GP acquiring collectors
+  defer model/output/persistence while more results await (initial results save
+  individually); passive submissions update/save per result. Core first transition
+  is global; passive cadence can be local. Core GP dispatch trains locally after
+  phantom insertion; passive point requests do not. Core lifecycle/budget gates
+  suppress initial acquisition transitions; passive experiments are externally driven.
+- GP update outputs precede observation/pending saves; core training/output errors
+  propagate before those saves, whereas passive catches them and saves accepted
+  data. Both grid result paths save observations then pending state before plotting.
+  Passive replacement predicts/plots without diagnostics, then saves (including
+  caught model/output failures). Broker finalization saves then plots explicitly.
+  Numeric recording/reload errors are outside passive training-error catches.
+- Pending-only request/cancel/replay changes normally save pending files without
+  plotting. Lazy asks may train/predict but do not register/save/plot. Duplicate
+  unknown results do not flush. Rejected grid readings still retire pending work
+  and currently save/plot. Invalid grid coordinates propagate in core, while
+  passive submission retires/logs and saves without a recorded cell update.
+- Recommended migration: shared high-level core result submission/flush using
+  existing numerical helpers and policy hooks; thin queue collectors and ROADMAP
+  adapters; then shared request/reservation, cancellation/replay persistence and
+  finalization. Preserve observed/measured coordinates in core result entries.
+  Keep locks/broker context/logging in adapters and worker ownership in the active
+  dispatcher. Core must remain independent of ROADMAP. Defer batch flushes under
+  explicit caller policy and flush only coherent operation state.
+- Centralizing without changing timing/errors is feasible via policy hooks;
+  uniform immediate durable saves even after model/output failures would be a
+  separately agreed change from current strict core behavior. "Plot on every
+  mutation" is not appropriate: pending phantoms/registration do not currently
+  refresh output buffers, and extra prediction/training changes performance/cadence.
+  Optional dirty tracking/coalescing is a later optimization, not required for the
+  first extraction. This is not a background-thread/hardware lifecycle redesign.
+
+No tests rerun for this review; last runtime validation remains 354 passing tests.
+
+## Latest implementation: shared core result submission (2026-12-20)
+
+- Implemented the user's first authorized migration step from the architecture
+  review. Added `Gp.submit_result(trial_id, value, variance=None, *, result=None,
+  has_pending_results=None)`. Core owns acceptance, trial retirement, real-data
+  recording, progress, model updates, observation/pending persistence, and plotting.
+  Positional submissions construct a record from requested coordinates/labels and
+  retain the service variance fallback. `result=entry` preserves measured positions,
+  worker labels, values/variance representations, and metadata. A mismatched entry
+  identity fails before retirement. Return True means a registered submission was
+  processed (possibly deferred or a rejected grid reading); False means unknown ID.
+- Core gpcam_process_measurement() and gridsearch_process_measurement() are now
+  thin adapters to the submission operation and still return None. Queue collectors
+  retain their APIs and supply the original callback. Core result-first scheduling,
+  cadence, initial-phase lifecycle/budget gates, and pending-file cleanup are unchanged.
+- `_external_result_submission=False` selects the default core workflow; the
+  passive service sets True for its existing externally driven policy. This keeps
+  early retirement, status handling, per-result model updates, and later progress
+  recording distinct from active core queue deferral/bookkeeping. The model-training
+  policy hook remains unchanged, preserving passive local/global choices and its
+  independence from core skipped-global state.
+- ROADMAP submit_result() now holds the lock, calls super(), and logs unknown or
+  successful results. Its existing positional API/None return remain; optional
+  worker-record/callback keywords support inherited processors. Error-logging hooks
+  `_handle_result_model_error()` and `_handle_result_grid_error()` keep the logger
+  in ROADMAP while shared submission owns continuation and persistence.
+- Preserved exact policy boundaries: core GP update/output errors propagate before
+  saves; passive GP catches/logs them with traceback and then records progress and
+  saves. Numeric recording/aggregation and save errors propagate without rollback.
+  Both grid paths save observations then pending state before plotting; core grid
+  lookup errors preserve the pending trial and propagate, while passive lookup
+  errors retire/log/save without updating a cell. Core GP progress precedes queue
+  deferral/training; passive GP progress follows the update/error boundary. Matching
+  initial-result saves and acquiring-queue deferral behavior remain unchanged.
+- Added nine regressions for direct core submission and real persistence/order,
+  unknown IDs, worker metadata/measured-coordinate preservation, direct queue
+  deferral/cadence, passive lock coverage through core I/O, off-grid retirement
+  differences, numerical-record failure boundaries, plot failures across both
+  optimizers/classes, save failures outside model-error handling, and mismatched
+  worker IDs. All 354 task-start tests continue to pass without test rewrites.
+- Updated both READMEs and method docs. Validation: all 363 active tests pass in
+  the phasespace environment; `git diff --check` is clean. Model data/persistence
+  use installed dependencies; training/dispatch/transports are mocked where needed.
+  No live broker, Protocol Studio, or hardware was tested.
+- Scope remains shared result submission only. Request/dispatch/cancel/replay
+  pending-only saves, dataset replacement's separate output policy, loop empty-file
+  cleanup, and broker finalization are unchanged for later migration decisions.
+
+## Latest cleanup: common submission scalar extraction (2026-12-20)
+
+- At the user's request, unified grid value/variance extraction in
+  `Gp.submit_result()` using np.asarray(...).item() before branching for core-only
+  diagnostic printing. Both policies accept Python scalars, NumPy scalars, and
+  one-element arrays (including multidimensional arrays with one element).
+  Empty/multi-element input raises ValueError before aggregation/saves.
+- Positional variance extraction and GP value-to-float conversion now also
+  explicitly extract scalars, avoiding implicit NumPy array conversion before the
+  grid path is reached. Full GP worker records still preserve their representations.
+  ROADMAP's success log extracts a scalar from the accepted value so its numeric
+  log format works with the supported array inputs; unknown IDs still return/log
+  before conversion. Log messages/order remain the same for scalar submissions.
+- Added three regressions: mixed value/variance representations through positional
+  and full-record grid submissions in both classes (including deprecation warnings
+  treated as errors); malformed cardinality with no saves/plots and existing core
+  versus passive retirement; and positional GP scalar/array pairs. Real aggregation
+  and saved values are verified. Existing cadence, queue, and stage-error tests pass.
+- Updated method docs and README. Validation: all 366 active tests pass;
+  `git diff --check` is clean. No live broker or hardware tested. Training cadence,
+  result timing, defaults, and persistence/error orchestration are unchanged.
+
+## Latest design discussion: submission outcomes and verbosity (2026-12-20)
+
+The user proposed replacing the two result-error logging hooks with a second
+submit_result() return value describing failure, and adding verbose for stdout.
+Discussion only; no implementation changes were requested/performed yet.
+
+- Direction is reasonable: return `(accepted, issue)` so adapters interpret/log
+  outcomes without error-handler inheritance. Preserve the distinction between
+  accepted observation/trial retirement and model-update success: a passive GP
+  training failure can leave accepted, saved data; an unmatched passive grid
+  position retires/saves pending state without a cell update. Unknown ID is not
+  accepted. Clean/deferred submissions have no failure issue.
+- Recommend an issue with a stable reason code and original exception (where
+  applicable), not only text, so traceback-aware adapter logging remains possible
+  after core returns. Keep current propagation for numeric recording/save errors
+  and strict core update/grid errors unless explicitly changing that policy.
+- Logging timing cannot be identical with return values alone: passive currently
+  logs caught model/grid errors before saves via hooks. A caller interpreting a
+  returned issue logs after saves. If a save subsequently fails, no tuple returns;
+  preserve the earlier issue through exception chaining/structured exception context
+  rather than silently losing it. This behavior choice must be explicit.
+- verbose should control ordinary stdout independently of submission policy and
+  logger messages. Suggested default False; core worker adapters can explicitly
+  pass True to preserve current grid measurement printing, while ROADMAP stays
+  quiet by default. The external policy flag still governs retirement, queue,
+  status, progress, and continuation differences; verbosity does not replace it.
+
+No tests rerun for this discussion. Last runtime validation remains 366 passing tests.
+
+## Latest implementation: submission issues and explicit verbosity (2026-12-20)
+
+- Implemented the user's approved design. Core submit_result() now returns
+  `(accepted, issue)` on normal returns. Added frozen `SubmissionIssue(code, error)`
+  in pse.gp, with optional original exception/traceback. Codes: unknown_trial
+  (accepted False), invalid_grid_position and model_update_failed (accepted True
+  under external policy), and grid_reading_rejected (accepted True; aggregation
+  rejected the value but pending retirement/save still occur). Clean or queue-
+  deferred submissions return `(True, None)`. Callers must unpack, not truth-test
+  the nonempty tuple. Acceptance is distinct from successful training/retention.
+- Removed _handle_result_model_error() and _handle_result_grid_error() from both
+  classes. External model/lookup catches now retain an issue and continue the
+  existing progress/save/plot path. ROADMAP unpacks core's return, logs issues
+  after persistence, preserves model traceback with explicit exc_info, then logs
+  success for accepted registrations as before. Unknown-ID logging and the
+  passive public None return remain. User explicitly accepted the logging-order
+  change; no new broker payload/topic/acknowledgment was introduced.
+- Strict core model/lookup exceptions, numeric recording/aggregation failures,
+  and save failures still propagate. If a caught external issue is followed by
+  another failure in progress recording, saving, or grid plotting, raise the later
+  error from the original issue exception. No tuple returns when an exception
+  propagates. This preserves original model/lookup details even when saving fails
+  before ROADMAP can inspect/log the returned issue.
+- Added `verbose=False` to core and passive submission. It controls only normal
+  grid stdout printing, not logs/backend warnings or continuation policy. Core
+  gpcam/grid worker processors explicitly pass True to retain prior grid output;
+  direct calls and passive submissions are quiet by default. The external policy
+  flag remains for retirement, queue, status, progress, and error-continuation
+  differences, with no control over ordinary measurement printing.
+- Updated previous return-value tests to check tuples and removed obsolete hook
+  mocks. Added six regressions for caught update issues/original tracebacks and
+  saved data, invalid-grid/rejected-reading codes, subsequent-error exception
+  chains, post-save passive logging under lock, verbosity independent of policy,
+  and worker-adapter printing. Existing cadence/queue/scalar/error/save-order
+  regressions pass. Updated both READMEs and method docs.
+- Validation: all 372 active tests pass; `git diff --check` is clean. No live
+  broker, Protocol Studio, or hardware tested. Older bool-return/hook descriptions
+  are historical; preserve other staged/unstaged work and local method ordering.
+
+## Latest implementation: explicit submission policies (2026-12-20)
+
+- Removed `_external_result_submission` from Gp and PSEPointService. Core
+  submit_result() now accepts independent keyword policies with core defaults:
+  retire_before_recording=False, update_model_per_result=False,
+  raise_update_errors=True, warn_unknown_trial=True. ROADMAP explicitly passes
+  True/True/False/False respectively under its existing lock and retains logging.
+  Core worker processors use the defaults and keep verbose=True. Direct core
+  calls can choose policies without changing object/class state.
+- update_model_per_result preserves the complete existing per-result update mode:
+  no queue callback or pending-count addition, model updates regardless of
+  lifecycle/budget gates (still guarded by the initial-data threshold), temporary
+  retraining status, previous status if ineligible or running after an attempt,
+  then progress. Default collector mode retains progress before training, queue
+  deferral/skipped-global accounting, scheduled count, lifecycle/budget gating,
+  and no status changes. Both modes share the model-update call/error boundary.
+- Retirement timing, model/output/grid-position error propagation, and unknown-ID
+  warnings are independent arguments. Numerical recording/aggregation and later
+  save errors still propagate; caught issues remain chained to subsequent errors.
+  Training cadence hooks and GP output/save versus grid save/plot order remain.
+- Updated both READMEs/method docs and replaced test fixture flag mutation with
+  explicit call arguments. Added four regressions exercising independent grid
+  retirement/error combinations, model errors in both update modes, per-result
+  threshold/status/progress/queue/count behavior, and per-call unknown-ID warnings.
+  Adapter regression verifies the four explicit ROADMAP choices.
+- Validation: all 376 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Earlier flag descriptions above are historical.
+
+## Latest implementation: shared delayed retirement (2026-12-20)
+
+- Removed retire_before_recording from core submit_result() and the ROADMAP
+  call. Both now use delayed retirement: grid retires after aggregation or a
+  handled lookup error; GP's existing recorder retires after appending and
+  refreshing model data. Training, outputs, progress, and persistence timing,
+  queue deferral, cadence, and other explicit error/status/warning policies remain.
+- ROADMAP conversion/recording failures now retain the pending trial and do not
+  add its ID to finished trials. Corrected submissions can reuse the ID when
+  recording has not partially changed data. Caught invalid-grid-position issues
+  and rejected grid readings still retire/save; strict lookup errors keep pending.
+  Later model/plot/save errors still occur after retirement, preventing duplicate
+  observations from resubmission.
+- Partial GP recording recovery is explicitly deferred: appending can succeed
+  before model-data refresh fails, leaving the observation and pending trial.
+  No rollback or automatic duplicate/retry recovery was added.
+- Updated retirement assertions, explicit adapter-argument checks, lookup/error
+  regression, both READMEs, and method docs. Added tests of corrected submissions
+  after conversion errors across both callers, optimizers, and numeric fields,
+  and pending retention after grid aggregation failures. Existing GP recording
+  failure and malformed-grid-result tests now require delayed retirement for both.
+- Validation: all 378 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Previous retirement-flag entries are historical.
+
+## Latest implementation: shared submission bookkeeping (2026-12-20)
+
+- Gp.submit_result() now sets gp_iteration to real observations plus remaining
+  pending registrations and calls record_progress() immediately afterward, before
+  queue checks or model updates, for both core and ROADMAP update modes.
+  Progress still counts completed observations only. Unrelated initialization,
+  low-level recorders, and dataset replacement behavior remain unchanged.
+- update_model_per_result now controls only queue deferral, first-preparation
+  lifecycle/budget gates, and retraining/running status management. Training
+  cadence hooks, skipped-global accounting, queue save deferral, readiness guards,
+  strict/caught error policies, and output/save order remain unchanged.
+- ROADMAP's progress is now current during training and after training failure.
+  If progress recording itself fails, neither path attempts model updates or
+  saves or changes status; the recorded observation/trial retirement remain.
+  A GP progress error no longer chains a training error because training has not
+  run. Grid progress error chaining is unchanged (lookup occurs earlier).
+- Updated legacy ROADMAP count/timing expectations, per-result status/queue tests,
+  failure-chain coverage, method docs, and both READMEs. Added shared accounting/
+  progress ordering checks with zero/multiple pending trials above/below quota
+  and a progress-failure regression for both callers. Model-error tests cover
+  current count/progress with strict/caught errors in both update modes.
+- Validation: all 380 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Previous count/progress policy entries are historical.
+  Partial GP recording recovery remains deferred.
+
+## Latest implementation: callback-controlled queue deferral (2026-12-20)
+
+- Moved the GP queue-deferral branch outside update_model_per_result. The
+  has_pending_results callback now controls deferral in either update mode;
+  None/False means no deferral. It is still checked only for acquisition-eligible
+  real data, after recording/accounting/progress. Submission never reads a queue.
+- True defers model updates; previously ready models also return before saves,
+  while an unready threshold-crossing result still saves observations/pending work.
+  Due global intervals on ready queued results retain skipped-global tracking.
+  Existing cadence hooks remain: core uses deferred-global state, ROADMAP retains
+  its modulo-based cadence and leaves that state untouched when training resumes.
+- update_model_per_result now controls only initial-preparation lifecycle/budget
+  gates and retraining/running status management. Deferral changes no status.
+  Other readiness, retirement, exception/logging, bookkeeping, and save/plot policies
+  remain unchanged. ROADMAP forwards explicit callbacks under its lock; ordinary
+  broker submissions supply none and retain immediate per-result processing.
+- Updated method docs, both READMEs, adapter callback assertions, and old queue-
+  policy comments/tests. Added regressions for both update modes with established
+  readiness or a first threshold crossing, deferred save/status behavior and
+  resumed core global training, plus opt-in ROADMAP deferral with its unchanged
+  local cadence on drain and no implicit queue inspection.
+- Validation: all 382 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Earlier flag-controlled queue descriptions are
+  historical. Partial GP recording recovery remains deferred.
+
+## Latest implementation: shared model-preparation policy (2026-12-20)
+
+- Removed core's first-preparation pause/cancellation/measurement-abort and total-
+  observation-budget gates from submit_result(). Both paths now attempt every
+  nondeferred model update; gpcam_update_acquisition_model() still enforces the
+  nonempty initial-data threshold. Final threshold-crossing observations can now
+  train and produce diagnostics/plots even when no further acquisition is needed.
+- Queue callback deferral and its save behavior/skipped-global bookkeeping remain.
+  update_model_per_result now controls only status: True uses retraining then
+  previous status if ineligible or running after an attempt; False leaves status
+  unchanged. Kept its current name for this focused change. Training cadence,
+  shared bookkeeping, strict/caught errors, retirement, and save/plot order remain.
+- No scheduling lifecycle or budget controls changed: pause drains pending results
+  without dispatch, cancellation/abort exit the loop, and dispatch remains capped
+  by total budget. If a result is submitted explicitly during those conditions,
+  model maintenance still proceeds. Partial GP recording recovery stays deferred.
+- Updated method/scheduler docs and both READMEs. Added a two-caller matrix across
+  pause/cancel/abort/budget, below-quota/eligible data, and deferred/nondeferred
+  results, verifying readiness, cadence, outputs, status, unchanged flags, progress,
+  and saves. Added scheduler coverage for first preparation at the total budget,
+  with no extra dispatch or acquisition ask. Updated cancellation-budget regression
+  to expect global training on its final threshold-crossing replacement result.
+- Validation: all 384 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Earlier first-preparation guard descriptions are
+  historical; preserve other staged/unstaged work and untracked archive files.
+
+## Latest implementation: submission preserves lifecycle status (2026-12-20)
+
+- Removed update_model_per_result from Gp.submit_result() and the ROADMAP call.
+  Submission no longer changes lifecycle status, temporarily or after an update,
+  including caught/raised model failures. It does not require an existing status
+  key or insert one. Lifecycle changes made during training remain intact.
+- Added the requested ROADMAP implementation comment: ordinary submissions no
+  longer report retraining or overwrite paused/stopping/failure states with
+  running. Explicit replace_data_and_retrain() behavior and status transitions
+  are unchanged; only its obsolete "Match submit_result" comment was clarified.
+- Queue callback deferral, initial-data guards, training cadence, iteration and
+  progress accounting, error policies/logging, retirement, diagnostics/plots, and
+  save ordering are unchanged. Model updates remain independent of lifecycle
+  flags/budget; scheduler controls are unchanged. Partial GP recording recovery
+  remains deferred.
+- Removed obsolete flag arguments from tests and updated during/after-training
+  status expectations. Queue/global-cadence regression now varies lifecycle
+  status instead of the removed flag. Added status-preservation coverage for
+  both callers with absent/ready/paused/stopping/idle/failure status, successful,
+  below-quota, queued, model-error, and save-error outcomes, plus a regression
+  where lifecycle changes to stopping during training. Updated both READMEs
+  and method docs; existing explicit dataset-retraining tests still pass.
+- Validation: all 386 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Earlier submission-status/flag descriptions above
+  are historical; preserve unrelated staged/unstaged work and archive files.
+
+## Latest implementation: shared submission error outcomes (2026-12-20)
+
+- Removed raise_update_errors from Gp.submit_result() and ROADMAP calls.
+  GP model preparation/restoration/training/prediction/diagnostic/plot exceptions
+  consistently become model_update_failed issues. Save the recorded observation
+  and remaining pending state before returning (True, issue), in both paths.
+  Direct core callers must inspect issues; core worker processors now raise the
+  original issue.error after saves, preserving exception identity/traceback.
+  ROADMAP retains locking/logging and public None return. Inherited processors
+  tolerate the adapter's None outcome because it already owns issue handling.
+- Invalid grid positions consistently return (False, invalid_grid_position issue)
+  before aggregation, retirement, progress, saves, or plotting. Retain the same
+  pending registration/ID for corrected submissions. Core grid processors raise
+  the original lookup error; ROADMAP logs the grid-position warning without
+  also logging unknown-ID or success. This deliberately replaces ROADMAP's old
+  retirement/discard behavior. Rejected grid readings still retire/save and return
+  grid_reading_rejected; issues without exceptions are not raised by processors.
+- Conversion, numerical recording/aggregation, progress, persistence, and grid
+  plotting errors still propagate. Save failure after a caught GP update error
+  raises the later error from the original issue exception. Grid lookup errors
+  no longer reach output stages, so their old later-output chaining tests were
+  replaced with no-side-effect/retained-pending and corrected-result coverage.
+- Lifecycle status, queue deferral, cadence, readiness, shared accounting/progress,
+  normal output/save order, and explicit replace_data_and_retrain() remain
+  unchanged. Partial GP recording recovery stays deferred.
+- Updated prior flag/error/save assertions, diagnostics/progress tests, method
+  docs, and both READMEs. Added processor regressions across phantom restoration,
+  training, prediction, and plotting errors, verifying saved real/pending data,
+  original traceback/identity, core raises versus ROADMAP logs; added grid processor
+  retention/no-write coverage. Direct-grid corrected submissions reuse the same ID.
+- Validation: all 388 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Older strict-before-save/invalid-grid-retirement
+  descriptions above are historical; preserve unrelated staged/unstaged work.
+
+## Latest implementation: shared unknown-trial warning (2026-12-20)
+
+- Removed warn_unknown_trial from Gp.submit_result() and the ROADMAP call, and
+  removed ROADMAP's duplicate unknown_trial warning branch. Core now always
+  emits one warning through pse.gp: "Ignoring result for unknown or finished
+  trial %s." ROADMAP uses that same logger/message under its existing lock.
+  verbose still controls only ordinary stdout, not warning emission.
+- Unknown/finished IDs still return (False, SubmissionIssue('unknown_trial'))
+  from core before conversion, worker-ID validation, recording, progress,
+  saves, plots, or training. ROADMAP retains public None and emits no success
+  log for ignored results. Model/grid-issue and normal result logging remain
+  with ROADMAP. Other submission/error/lifecycle/cadence policies are unchanged.
+- Replaced the per-call warning-switch test with both-caller/both-optimizer
+  coverage for unknown and finished IDs, asserting exactly one core warning,
+  no duplicate adapter warning/success/stdout, unchanged pending/finished/control
+  state, and no processing/output side effects even with malformed values and
+  mismatched worker metadata. Updated adapter forwarding and replay/duplicate
+  logger expectations, method docs, and both READMEs.
+- Validation: all 388 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Earlier warning-switch descriptions above are
+  historical. Partial GP recording recovery remains deferred.
+
+## Latest implementation: worker-owned measurement stdout (2026-12-20)
+
+- Removed verbose from Gp.submit_result() and the ROADMAP adapter, all forwarding,
+  and GP/grid processor calls. Submission itself no longer prints measurement
+  details. Moved the existing grid print statements into
+  gridsearch_process_measurement(), before submission/lookup, retaining scalar
+  formatting and the existing newlines even if later lookup/output/save fails.
+  GP processing had no measurement print and remains quiet.
+- The grid processor prints only registered trials after extracting one scalar
+  from both value and variance. Unknown/finished IDs skip printing and flow to
+  core's shared warning/outcome; malformed scalar inputs raise before printing
+  or processing and retain pending work. Scalar extraction in submission remains
+  for direct callers; the processor's extraction is for console formatting.
+- ROADMAP ordinary submissions remain quiet and keep locking/logging/public None.
+  Logger/backend output, shared submission outcomes, exception/save policies,
+  cadence, queue deferral, lifecycle status, and replace_data_and_retrain() remain
+  unchanged. Inherited grid processors retain their console output.
+- Updated method docs, both READMEs, and old verbosity tests. Regressions now
+  cover quiet direct submissions for both optimizers/callers, exact grid stdout
+  present before submission with one-element array scalars, no verbosity kwargs
+  forwarded, quiet GP processing, and no grid stdout/output writes for unknown
+  or malformed measurements. Partial GP recording recovery remains deferred.
+- Validation: all 390 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Earlier verbose-flag descriptions are historical.
+
+## Latest implementation: common progress and save stages (2026-12-20)
+
+- Simplified Gp.submit_result() into optimizer-specific recording/retirement,
+  shared record_progress(), GP-only queue/update handling, shared ordered
+  results_io()/trials_in_flight_save_to_file(), and grid-only plotting afterward.
+  No helper methods or new policy flags were introduced.
+- Order is unchanged: GP records/retires and counts pending work, records progress,
+  checks queue deferral, trains/predicts/records diagnostics/plots, then saves
+  observations and pending trials. Grid aggregates/retires, records progress,
+  saves observations/pending state, then plots. Rejected grid readings still
+  follow the shared progress/save/plot path; invalid positions and unknown IDs
+  return before it. Ready queued GP results still skip updates/saves, while
+  unready threshold-crossing queued results still save individually.
+- Narrowed the outer GP exception boundary to the common save stage: only saves
+  can fail after a caught model-update issue. Save failures still chain that
+  original issue exception; progress/queue/numerical/grid-plot failures propagate
+  as before. Core raises versus ROADMAP logging, readiness, cadence, status,
+  stdout, locking, and explicit dataset replacement are unchanged.
+- Added a full progress/train/predict/plot/observation-save/pending-save order
+  regression for both callers, GP, grid, and rejected grid readings. Expanded
+  the progress-failure regression to both optimizers/callers, verifying that
+  retirement/recording remain but no update/save/plot follows. Existing queue,
+  invalid-position, model-issue, save-error-chain, and diagnostics tests pass.
+  Updated method docs and both READMEs. Partial GP recording recovery stays deferred.
+- Validation: all 391 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Preserve unrelated staged/unstaged work and archive.
+
+## Latest implementation: explicit grid nonmatch result (2026-12-20)
+
+- gridsearch_nearest_indices() now returns None for out-of-tolerance coordinates
+  or nonexact singleton-axis coordinates. Matching still returns the index tuple
+  (including valid zero indices), with unchanged inclusive/local-spacing/tie/
+  descending-axis behavior. Malformed/nonfinite positions, invalid tolerances,
+  and invalid/empty/nonfinite/duplicate axes still raise. All axes are validated
+  even if an earlier coordinate does not match, avoiding hidden configuration errors.
+- Updated both production callers to test `is None` instead of catching ValueError.
+  ask_points() skips unmatched pending positions when reserving cells; these
+  registrations still prevent completion. Invalid pending positions/grid config
+  now propagate instead of silently being skipped. submit_result() returns the
+  existing unaccepted invalid_grid_position issue for None, retaining pending
+  work and skipping progress/saves/plots; its ValueError is constructed for core
+  processors to raise. Malformed inputs/configuration now propagate directly,
+  including through ROADMAP, instead of being converted into no-match warnings.
+- Core processor raise/ROADMAP no-match logging, corrected submission reuse,
+  retirement, cadence, queue deferral, shared progress/saves, and output order
+  are unchanged. Partial GP recording recovery remains deferred.
+- Updated ordinary-miss tests across tolerance boundaries, zero tolerance,
+  nonuniform/endpoint/fine/singleton grids to expect None, and adjusted the
+  processor nonmatch stub. Added validation-after-earlier-nonmatch coverage and
+  both-caller integration tests for no cell reservation/completion blocking and
+  validation propagation through selection, direct submission, and worker
+  processing, retaining trials without writes. Updated method docs and both READMEs.
+- Validation: all 394 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Previous exception-for-no-match descriptions are
+  historical; preserve unrelated staged/unstaged work and archive files.
+
+## Latest implementation: warn on ordinary grid nonmatches (2026-12-20)
+
+- submit_result() now returns (False, SubmissionIssue('invalid_grid_position'))
+  for matcher None, without constructing a synthetic ValueError. issue.error
+  is None. It still retains pending identity, skips aggregation/retirement/
+  progress/saves/plots, and leaves direct callers to inspect the returned issue.
+- Core gridsearch_process_measurement() now logs one pse.gp warning for the
+  nonmatch, including measured position, and returns normally. ROADMAP keeps
+  its existing one-warning behavior; inherited processors do not duplicate it
+  because its submission adapter already owns issue logging. No unknown-ID or
+  success log accompanies a nonmatch. Genuine malformed-position/grid-config
+  exceptions still raise directly through both paths. Other returned exceptions
+  remain raised by core processors; GP update-error handling is unchanged.
+- Updated issue.error assertions and processor/collector expectations from raises
+  to one warning without saves/retirement. Both-caller regression checks exactly
+  one warning from the appropriate logger and then successfully processes a
+  corrected measurement with the same trial ID. Existing malformed-input/
+  invalid-configuration propagation tests remain passing. Updated method docs,
+  both READMEs, and current-state notes. Partial GP recording recovery is deferred.
+- Validation: all 394 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Earlier synthetic-exception/raise-on-nonmatch
+  descriptions above are historical; preserve unrelated work and archive files.
+
+## Latest clarification: preserve saves after model-update failure (2026-12-20)
+
+- Kept the exception handler around gpcam_update_acquisition_model() in
+  submit_result(). Added a comment explaining that retaining the error allows
+  observations and pending trials to be saved before the caller raises or logs
+  it. The user explicitly confirmed this exception-handling policy.
+- Comment/documentation-only change; runtime behavior is unchanged. Tests were
+  not rerun. Last runtime validation remains 394 passing active tests;
+  `git diff --check` is clean.
+
+## Final review: streamlined result submission (2026-12-20)
+
+- Reviewed the live submit_result() implementation, both core worker processors,
+  ROADMAP adapter, and recording/readiness/training helpers. No new defects or
+  further implementation changes identified. Preserved the user's local method
+  ordering and other staged/unstaged changes.
+- Verified early rejection/retained pending work, shared progress and ordered
+  saves, GP-versus-grid plotting order, queue deferral and training cadence,
+  model-error reporting after persistence, save-error exception chaining,
+  warning ownership, lifecycle-status preservation, and caller synchronization.
+- Full active unittest suite rerun: all 394 tests pass. `git diff --check` is
+  clean. No live broker or hardware tested. Partial GP recording recovery remains
+  the explicitly deferred limitation; submission is not transactional.
 
 ## Context to read next
 

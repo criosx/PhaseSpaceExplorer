@@ -236,10 +236,10 @@ class TestTrialRegistry(unittest.TestCase):
         self.assertIs(gp._in_flight[trial_id], original)
         gp.submit_result(trial_id, 3., .1)
         self.assertEqual(gp.gpCAMstream.iloc[0]['trial_id'], trial_id)
-        with self.assertLogs(broker.logger, level='WARNING'):
+        with self.assertLogs('pse.gp', level='WARNING'):
             gp.submit_result(trial_id, 3., .1)
         self.assertEqual(len(gp.gpCAMstream), 1)
-        gp.retrain([{'trial_id': trial_id, 'parameters': parameters, 'value': 3., 'variance': .1}])
+        gp.replace_data_and_retrain([{'trial_id': trial_id, 'parameters': parameters, 'value': 3., 'variance': .1}])
         self.assertEqual(gp.gpCAMstream['trial_id'].tolist(), [trial_id])
         with self.assertRaises(ValueError):
             gp.notify_in_flight(trial_id, parameters)

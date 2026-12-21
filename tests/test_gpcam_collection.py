@@ -42,25 +42,23 @@ class TestGpCAMCollection(unittest.TestCase):
                 'value': value, 'variance': .01, 'mutual information': None,
                 'itlabel': len(self.gp.gpCAMstream), 'trial_id': trial_id}
 
-    def test_collector_retrieves_one_result_and_forwards_phase_and_pending_check(self):
+    def test_collector_retrieves_one_result_and_forwards_pending_check(self):
         gp = self.gp
-        for initialized in (False, True):
-            with self.subTest(initialized=initialized):
-                first, second = self.result(0.), self.result(.5)
-                gp.measurement_results_queue.put(first)
-                gp.measurement_results_queue.put(second)
+        first, second = self.result(0.), self.result(.5)
+        gp.measurement_results_queue.put(first)
+        gp.measurement_results_queue.put(second)
 
-                def process(result, gpcam_initialized, has_pending_results):
-                    self.assertIs(result, first)
-                    self.assertEqual(gpcam_initialized, initialized)
-                    self.assertTrue(has_pending_results())
+        def process(result, has_pending_results):
+            self.assertIs(result, first)
+            self.assertTrue(has_pending_results())
 
-                with patch.object(gp, 'gpcam_process_measurement', side_effect=process) as process_mock:
-                    self.assertIsNone(gp.gpcam_collect_measurement(gpcam_initialized=initialized))
+        with patch.object(gp, 'gpcam_process_measurement', side_effect=process) as process_mock:
+            self.assertIsNone(gp.gpcam_collect_measurement())
 
-                process_mock.assert_called_once()
-                self.assertIs(gp.measurement_results_queue.get_nowait(), second)
-                self.assertTrue(gp.measurement_results_queue.empty())
+        process_mock.assert_called_once()
+        self.assertIs(gp.measurement_results_queue.get_nowait(), second)
+        self.assertTrue(gp.measurement_results_queue.empty())
+
 
     def test_direct_processing_updates_model_pending_progress_and_outputs_without_queue(self):
         gp = self.gp
@@ -74,7 +72,9 @@ class TestGpCAMCollection(unittest.TestCase):
         result = self.result(0.)
         gp.measurement_results_queue.put(result)
 
-        self.assertIsNone(gp.gpcam_process_measurement(self.result(0.), gpcam_initialized=True))
+        gp.gpcam_init_dataset_size = 1
+        gp._acquisition_ready = True
+        self.assertIsNone(gp.gpcam_process_measurement(self.result(0.)))
 
         self.assertEqual(len(gp.gpCAMstream), 1)
         self.assertEqual(gp.gpCAMstream.iloc[0]['value'], 3.)
@@ -105,7 +105,9 @@ class TestGpCAMCollection(unittest.TestCase):
             return True
 
         pending = Mock(side_effect=pending_check)
-        gp.gpcam_process_measurement(self.result(.5), gpcam_initialized=True,
+        gp.gpcam_init_dataset_size = 1
+        gp._acquisition_ready = True
+        gp.gpcam_process_measurement(self.result(.5),
                                      has_pending_results=pending)
 
         pending.assert_called_once_with()
@@ -113,7 +115,9 @@ class TestGpCAMCollection(unittest.TestCase):
         self.assertEqual(self.effects.mock_calls, [])
         gp.my_ae.posterior_mean.assert_not_called()
 
-        gp.gpcam_process_measurement(self.result(1.), gpcam_initialized=True)
+        gp.gpcam_init_dataset_size = 1
+        gp._acquisition_ready = True
+        gp.gpcam_process_measurement(self.result(1.))
 
         gp.measurement_results_queue.get.assert_not_called()
         gp.measurement_results_queue.empty.assert_not_called()
@@ -123,18 +127,21 @@ class TestGpCAMCollection(unittest.TestCase):
 
     def test_collector_sees_results_arriving_during_observation_recording(self):
         gp = self.gp
+        gp.gpCAMstream.loc[0] = dict(position=np.array([0.]), value=1., variance=.1, trial_id='seed')
         first, second = self.result(0.), self.result(.5)
         gp.measurement_results_queue.put(first)
         record_observation = gp.gpcam_record_observation
 
-        def record_and_receive(result):
-            record_observation(result)
+        def record_and_receive(result, **kwargs):
+            record_observation(result, **kwargs)
             gp.measurement_results_queue.put(second)
 
         with patch.object(gp, 'gpcam_record_observation', side_effect=record_and_receive):
-            gp.gpcam_collect_measurement(gpcam_initialized=True)
+            gp.gpcam_init_dataset_size = 1
+            gp._acquisition_ready = True
+            gp.gpcam_collect_measurement()
 
-        self.assertEqual(len(gp.gpCAMstream), 1)
+        self.assertEqual(len(gp.gpCAMstream), 2)
         self.assertEqual(self.effects.mock_calls, [])
         self.assertIs(gp.measurement_results_queue.get_nowait(), second)
 
@@ -154,7 +161,9 @@ class TestGpCAMCollection(unittest.TestCase):
         gp.my_ae.tell.side_effect = RuntimeError('model failed')
 
         with self.assertRaisesRegex(RuntimeError, 'model failed'):
-            gp.gpcam_process_measurement(self.result(0.), gpcam_initialized=True)
+            gp.gpcam_init_dataset_size = 1
+            gp._acquisition_ready = True
+            gp.gpcam_process_measurement(self.result(0.))
 
         self.assertEqual(self.effects.mock_calls, [])
         gp.measurement_results_queue.get.assert_not_called()
@@ -194,7 +203,9 @@ class TestGpCAMCollection(unittest.TestCase):
         }
         gp.measurement_results_queue.put(self.result(0.))
 
-        gp.gpcam_collect_measurement(gpcam_initialized=True)
+        gp.gpcam_init_dataset_size = 1
+        gp._acquisition_ready = True
+        gp.gpcam_collect_measurement()
 
         self.assertEqual(gp.my_ae.tell.call_count, 2)
         args, kwargs = gp.my_ae.tell.call_args
@@ -213,21 +224,26 @@ class TestGpCAMCollection(unittest.TestCase):
 
     def test_queued_results_defer_training_and_saving_until_queue_is_drained(self):
         gp = self.gp
+        gp.gpCAMstream.loc[0] = dict(position=np.array([0.]), value=1., variance=.1, trial_id='seed')
         gp.measurement_results_queue.put(self.result(0.))
         gp.measurement_results_queue.put(self.result(.5))
 
-        gp.gpcam_collect_measurement(gpcam_initialized=True)
-
-        self.assertEqual(len(gp.gpCAMstream), 1)
-        self.assertEqual(gp.task_dict['progress'], '25.00%')
-        self.assertFalse(gp.skipped_global_training)
-        self.assertEqual(self.effects.mock_calls, [])
-        gp.my_ae.posterior_mean.assert_not_called()
-
-        gp.gpcam_collect_measurement(gpcam_initialized=True)
+        gp.gpcam_init_dataset_size = 1
+        gp._acquisition_ready = True
+        gp.gpcam_collect_measurement()
 
         self.assertEqual(len(gp.gpCAMstream), 2)
         self.assertEqual(gp.task_dict['progress'], '50.00%')
+        self.assertTrue(gp.skipped_global_training)
+        self.assertEqual(self.effects.mock_calls, [])
+        gp.my_ae.posterior_mean.assert_not_called()
+
+        gp.gpcam_init_dataset_size = 1
+        gp._acquisition_ready = True
+        gp.gpcam_collect_measurement()
+
+        self.assertEqual(len(gp.gpCAMstream), 3)
+        self.assertEqual(gp.task_dict['progress'], '75.00%')
         gp.gpcam_train.assert_called_once_with(method='global')
         gp.results_io.assert_called_once_with()
         gp.trials_in_flight_save_to_file.assert_called_once_with()
@@ -242,7 +258,9 @@ class TestGpCAMCollection(unittest.TestCase):
         gp.measurement_results_queue.put(self.result(0.))
         gp.my_ae.posterior_mean.return_value = {'m(x)': np.array([.25, .75])}
 
-        gp.gpcam_collect_measurement(gpcam_initialized=True)
+        gp.gpcam_init_dataset_size = 1
+        gp._acquisition_ready = True
+        gp.gpcam_collect_measurement()
 
         gp.my_ae.posterior_mean.assert_called_once()
         np.testing.assert_array_equal(gp.my_ae.posterior_mean.call_args.args[0], [[.5], [1.]])
@@ -312,12 +330,16 @@ class TestGpCAMCollection(unittest.TestCase):
         gp.measurement_results_queue.put(self.result(.5))
         gp.measurement_results_queue.put(self.result(1.))
 
-        gp.gpcam_collect_measurement(gpcam_initialized=True)
+        gp.gpcam_init_dataset_size = 1
+        gp._acquisition_ready = True
+        gp.gpcam_collect_measurement()
 
         self.assertTrue(gp.skipped_global_training)
         self.assertEqual(self.effects.mock_calls, [])
 
-        gp.gpcam_collect_measurement(gpcam_initialized=True)
+        gp.gpcam_init_dataset_size = 1
+        gp._acquisition_ready = True
+        gp.gpcam_collect_measurement()
 
         self.assertEqual(len(gp.gpCAMstream), 3)
         gp.gpcam_train.assert_called_once_with(method='global')

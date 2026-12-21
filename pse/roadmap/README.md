@@ -92,7 +92,80 @@ position agrees; conflicting or completed IDs are rejected. Repeated result
 delivery does not record a measurement twice. Full-dataset replacement preserves
 the supplied IDs and requires a distinct nonempty `trial_id` for every record.
 
+Replay delegates to `Gp.notify_in_flight(trial_id, params)` under the service lock.
+Core owns parameter mapping, idempotent registration, real-data refresh, guarded
+batch phantom restoration, and GP completed-plus-pending accounting. The service
+logs success then saves its pending snapshot, including matching replays. Model
+errors propagate without undoing registration or saving; replay can retry the
+refresh. Replay does not ask, train, start workers, or control physical experiments.
+
 ### Shared point selection
+
+`PSEPointService.submit_result()` is a locking/logging adapter around
+`Gp.submit_result()`. Core owns acceptance, recording, progress, model updates,
+ordered observation/pending saves, and plotting. Both submission paths return
+issues consistently; the service unpacks `(accepted, issue)` and returns `None`
+publicly. Core logs unknown/finished trial IDs once through `pse.gp`; ROADMAP
+adds no duplicate warning or success log for those submissions. Other broker-
+facing result logs remain in this adapter.
+
+GP update failures return `model_update_failed` after saving the real observation
+and pending state. Core worker processors then raise the original error; ROADMAP
+logs it with its traceback. An invalid grid position returns accepted=False and
+`invalid_grid_position`, retaining the pending trial for a corrected result with
+the same ID. This issue represents an ordinary no-match result from
+`gridsearch_nearest_indices()` (None); matching returns an index tuple. Its
+`issue.error` is None: no synthetic exception is constructed. Core grid processing
+now warns on ordinary nonmatches, as ROADMAP does, and can accept a corrected
+measurement using the same pending ID.
+Malformed/nonfinite positions, invalid tolerances, and invalid grid axes still
+raise exceptions through both submission and selection, rather than becoming
+ordinary grid-position issues. All axes are validated even after a nonmatch.
+An unmatched pending position reserves no cell but still prevents completion.
+A no-match submission does not update progress, aggregate, save, or plot. ROADMAP emits
+only the grid-position warning, without an unknown-ID or success log. A rejected
+grid reading remains an accepted registration with `grid_reading_rejected` and
+retirement/saves. Unknown IDs do no work and get the shared core warning.
+
+Conversion, numerical recording, aggregation, progress, save, and grid plotting
+errors still propagate. A save failure following a caught GP model/output issue
+chains the original exception; no tuple is returned. No raise-update-error flag
+remains. Low-level numerical APIs keep their existing exception behavior.
+
+Both paths leave lifecycle status unchanged, including during training and after
+failures. Explicit `replace_data_and_retrain()` retains its separate status
+transitions. Nondeferred model updates enforce the initial-data threshold but
+ignore lifecycle flags and total budget; the scheduler still controls dispatch.
+Queue deferral depends solely on the optional `has_pending_results` callback,
+forwarded under the service lock. ROADMAP defaults to none and immediate updates.
+For eligible data, True defers training and, if already ready, saves; initial-
+transition observations still save individually. No implicit queue inspection
+occurs. Core and ROADMAP training-cadence hooks remain distinct and unchanged.
+
+GP submission counts completed observations plus remaining pending trials in
+`gp_iteration` and records completed-observation progress before model updates
+or queue checks. Core now shares a single progress call and ordered observation/
+pending saves across GP and grid paths. Grid progress follows aggregation/retirement;
+GP model/outputs precede the saves, and grid plotting follows them. Grid progress counts retained readings capped at `miniter` per cell;
+pending work never contributes. Incremental grid progress tracking remains deferred.
+Both paths delay retirement until recording/aggregation completes. Corrected
+results can reuse pending IDs after conversion/recording failures if data have
+not partially changed. Partial GP recording recovery remains deferred.
+
+Worker processors preserve complete measured records and metadata; inherited
+processors using the ROADMAP adapter leave issue handling to it. Broker payloads
+are unchanged. Both submission APIs are quiet without a verbose argument.
+Measurement stdout is owned by core's grid worker processor, before submission;
+ordinary ROADMAP submissions and GP processing do not print measurements.
+Logger/backend messages retain their existing behavior.
+
+Trial cancellation delegates to `Gp.cancel_trial()` under the service lock.
+The core retires only that identity, removes its phantom, and restores remaining
+pending placeholders without training or updating prediction/plot outputs. GP
+budget accounting excludes cancelled registrations. The service retains its
+unknown-ID logging and saves remaining pending trials after successful cancellation.
+It does not stop external experiments or worker threads; late results for the
+cancelled identity are ignored. Model/save errors propagate without rollback.
 
 `PSEPointService.request_point()` calls inherited `Gp.ask_points(n=1, ...)` while
 holding its service lock. Selection, placeholder insertion, trial registration,
@@ -108,7 +181,28 @@ pending positions for twenty attempts, followed by one unrestricted fallback
 draw on exhaustion; exclusion remains best-effort. Pending counts and
 `gp_iteration` do not end the initial phase. Acquisition keeps configured
 parameter bounds for continuous suggestions and inserts its usual placeholder.
-Requests do not train; result submission retains the passive training policy.
+Requests lazily prepare an eligible model before its first acquisition ask;
+already-ready requests do not train. Result submission retains its existing
+global/local cadence through the inherited core acquisition-model update method, restoring
+pending placeholders in a batch. Training/output errors are still logged and
+the real observation and remaining pending trials are saved. Successful updates
+set shared acquisition readiness; failures can be retried by a later ask.
+Dataset replacement and full model reconstruction invalidate readiness.
+
+The service overrides only `gpcam_observation_training_policy()`: global training
+when completed count is divisible by `train_global_every or 1`, otherwise local.
+This includes the threshold-crossing result; readiness does not force global
+training. Core queue-deferral flags are neither consulted nor cleared. The
+submission wrapper retains locking and logging. Shared submission owns status
+changes and saves under that external-service policy.
+The shared update operation is `Gp.gpcam_update_acquisition_model()`; it reuses
+an already-ready model unless `force=True` requests another update.
+
+Restoration computes all pending means from the same pre-append model and tells
+them together. Initialization/restart, replay, cancellation, result updates, and
+retraining use this batch policy. There is no sequential restoration option.
+This can change predictions compared with the former sequential policy because
+fvGP's default prior mean depends on the dataset, including appended phantoms.
 
 All passive phantom insertion requires at least one real observation and a
 completed count at or above `gpcam_init_dataset_size`. Below that threshold,
@@ -117,6 +211,8 @@ dataset replacement retain pending registrations without posterior-mean
 placeholders. A threshold-crossing result enables restoration of remaining
 pending trials. Replacing data with fewer initial observations removes existing
 phantoms and defers their restoration until the threshold is reached again.
+The guard is shared in `Gp.gpcam_phantom_tell()`; ROADMAP calls it directly
+without a separate `_phantom_tell()` wrapper.
 
 Grid requests select missing/below-`miniter` cells by lowest completed `n_iter`,
 excluding pending cells. The shared `_grid_cursor` breaks ties by cyclic distance
@@ -191,7 +287,7 @@ explicitly replays `notify_in_flight` for a dropped trial, that command register
 it again; omit replay for trials intentionally abandoned.
 
 ROADMAP's `initialize()` prepares and validates its candidate space, then uses
-the core model-building helper and restores pending placeholders sequentially
+the core model-building helper and restores pending placeholders in a batch
 once the real-data threshold above is met,
 without adjusting the core loop's iteration counter. Core `Gp.initialize()`
 restores pending placeholders in a batch and counts dispatched trials.

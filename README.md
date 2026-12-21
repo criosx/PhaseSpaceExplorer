@@ -149,7 +149,7 @@ exists. Below that quota, restart loads real data without predicting or adding
 placeholders; pending trials still occupy capacity and are excluded from initial
 sampling on a best-effort basis. The acquisition transition restores their
 placeholders once the initial-data quota is met. Passive ROADMAP uses the same
-real-data threshold, retaining its sequential restoration and training policy.
+real-data threshold, using batch restoration while retaining its own training policy.
 With `keep_in_flight=False`, only completed
 observations enter the new model; pending trials and their placeholders are
 dropped. `restart=False` starts without loading previous observations or trials.
@@ -198,11 +198,110 @@ subclass can select that GP class by overriding `pse_go()` and calling
 `start_gp_thread(data, gpobject=YourGpClass)`. These startup hooks no longer
 accept `from_pause`; resume and retained-object execution have separate endpoints.
 
+### Shared result submission
+
+`Gp.submit_result()` accepts a registered result and owns trial retirement,
+progress, model updates, observation/pending saves, and plotting. Initialize the
+model before GP submission. Positional submissions use the requested position and
+stored trial label; omitted variance uses `signal_estimate * 1e-6`. Callers provide
+synchronization. Both optimizer paths share one progress-recording stage after
+recording/retirement and one ordered observation-then-pending save stage. GP
+model/outputs run between progress and saves; grid plotting runs after saves.
+
+Unpack its return as `accepted, issue`. Acceptance indicates a processed registration,
+including deferred updates or a rejected grid reading; it does not indicate optimizer
+completion or successful training. Do not truth-test the tuple itself. `issue` is
+`None` for clean/deferred submissions, otherwise a `SubmissionIssue` from `pse.gp`
+with a stable `code` and optional original `error` (including its traceback):
+
+| Issue code | Accepted | Meaning |
+|---|---|---|
+| `unknown_trial` | False | No registered work; no conversion, retirement, or saves |
+| `invalid_grid_position` | False | Trial remains pending; no aggregation, progress update, saves, or plot; corrected results can reuse the ID |
+| `model_update_failed` | True | GP observation and pending state saved, but model preparation, training, or outputs failed |
+| `grid_reading_rejected` | True | Aggregation rejected an incompatible reading; retirement and saves still occurred |
+
+Submission returns model/nonmatch issues consistently in core and ROADMAP. Core
+worker processors raise returned GP update exceptions after data saves; ordinary
+grid nonmatches log a warning instead. ROADMAP logs issues, retaining its service
+lock and public `None` return. Nonmatches produce one grid warning in either
+processor path, without an unknown-ID or success log. Model issues are logged after saves with the original
+traceback. Direct `Gp.submit_result()` callers must inspect returned issues themselves.
+
+Malformed grid positions and invalid grid configuration raise directly, as do
+conversion, numerical recording, aggregation, progress, saving, and grid plotting
+errors. An ordinary nonmatch returns an invalid_grid_position issue with
+`error=None`; direct submission callers inspect it, while core grid processors
+and ROADMAP warn and retain the trial for correction. If saving fails after a
+caught GP update issue, the save error chains the original model/output exception; no tuple is returned.
+Low-level numerical recorders retain their existing exception behavior.
+
+Core processors delegate with `result=entry`, preserving actual measured coordinates
+and worker metadata. Their successful return remains `None`. Inherited processors
+using ROADMAP's logging adapter leave issue handling to that adapter.
+The optional `has_pending_results` callback alone controls GP queue deferral in
+both paths. It runs after recording/accounting/progress and only for acquisition-
+eligible data; submission never reads a queue itself. None or False means no queue
+deferral. True defers model updates; previously ready models also defer saves,
+while an initial transition still saves the observation and pending state.
+Deferred core global-training intervals remain remembered. ROADMAP supplies no
+callback by default and retains its training-cadence hook when updates resume.
+
+Both grid submission paths extract one scalar from value and variance using
+`np.asarray(...).item()`. Python numbers, NumPy scalars, and one-element arrays
+are supported; empty/multi-element arrays fail before aggregation or saves.
+Positional GP values/variances also use explicit extraction before float conversion;
+complete GP worker records retain their existing representation. ROADMAP's success
+logs use the extracted value, avoiding implicit array-to-scalar conversion.
+
+Both callers delay retirement until grid aggregation or GP recording completes,
+then retire before training, plotting, and saves. Conversion/recording errors leave
+the trial pending, allowing corrected submissions when recording has not partially
+changed data. Rejected grid readings still retire. GP recording can append before
+its model-data refresh fails; recovery from that partial state remains deferred.
+
+Submission leaves lifecycle status unchanged, including during training and after
+errors. Lifecycle owners manage status; explicit ROADMAP
+`replace_data_and_retrain()` retains its separate status transitions.
+Both GP paths set `gp_iteration` to completed observations plus remaining pending
+trials and record completed-observation progress before model updates or queue checks.
+They attempt every nondeferred update regardless of pause/cancellation/abort flags
+or total budget, subject to the initial-data threshold. Scheduling/dispatch retains
+its lifecycle and budget controls. GP outputs precede saves; grid saves precede plots.
+
+Unknown/finished trial IDs emit one warning from `pse.gp` in both paths, before
+conversion or output side effects. ROADMAP does not add a second warning or a
+success log. Measurement stdout belongs to `gridsearch_process_measurement()`,
+which prints known trials' scalar readings before submission and lookup. Unknown
+IDs and malformed scalar inputs do not print measurements. GP processing and
+both direct submission APIs produce no measurement stdout; logger/backend
+messages retain their existing behavior. Neither submission API has a verbose flag.
+There are no external-submission, retirement, update-mode, raise-update-error,
+or unknown-trial-warning policy switches. Pending-only persistence and explicit
+finalization are unchanged.
+
+Use shared submission for the complete result workflow rather than appending a
+record and submitting it again with the same identity.
+
 ### Point suggestions
 
+Progress is recorded through `Gp.record_progress()` at the existing core and
+passive result-processing points. GP progress is completed real observations
+divided by `gpcam_iterations`. Grid progress is the sum of retained readings,
+capped at `miniter` for each populated cell, divided by
+`results.size * miniter`; missing results contribute zero. For example, three
+cells requiring three readings each with counts `[3, 1, 0]` report `44.44%`.
+Percentages are capped at 100%; zero/nonpositive denominators use a safe minimum
+of one, and grid cells require at least one reading for progress purposes.
+Pending work never contributes. A displayed 100% does not override pending-work
+or lifecycle completion checks. Grid progress is recalculated from arrays on
+each call; incremental accounting is deferred. Calling numerical recorders or
+loading results does not introduce additional automatic progress updates.
+
 `Gp.ask_points(n=1, bounds=None, start_index=None)` suggests points without
-registering trials, dispatching measurements, inserting placeholders, training,
-or saving. In gpCAM mode it delegates to `gpcam_ask_points()`, which selects
+registering trials, dispatching measurements, advancing counters, or saving.
+GP acquisition can lazily restore pending placeholders, train, and predict when
+the model is eligible but not yet acquisition-ready. In gpCAM mode it delegates to `gpcam_ask_points()`, which selects
 initial sampling when `len(gpCAMstream) < gpcam_init_dataset_size` at call entry.
 All `n` points then use initial sampling, even if the batch crosses the threshold.
 Every initial point, including the first, is drawn randomly from
@@ -224,18 +323,55 @@ observations have completed. Acquisition then restores pending
 placeholders, globally trains, and predicts once. An empty dataset with no
 pending trial and no initial-sampling quota fails with a configuration error.
 
+`gpcam_acquisition_eligible()` checks for nonempty real data meeting the quota;
+`gpcam_is_acquisition_ready()` additionally requires a successfully prepared model.
+Both are side-effect-free. `gpcam_record_observation(result)` records and retires
+the trial, refreshes real data, and applies training through
+`gpcam_update_acquisition_model(method=None, outputs=True, force=True, refresh_data=False)`.
+Its first eligible core observation update globally trains,
+predicts, records diagnostics on the last observation, and plots once; subsequent
+updates follow the existing global/local cadence. Lazy preparation during an ask
+remains prediction-only and does not record diagnostics or plot.
+Both core observation-update paths use `gpcam_update_acquisition_model()` once: the
+first transition, due training intervals, and remembered deferred global work use
+global training; other established-phase updates use local training.
+ROADMAP inherits the same update method and customizes only
+`gpcam_observation_training_policy(acquisition_ready)`, which returns the training
+method and whether to manage core's deferred-global flag. Its per-result cadence
+ignores previous readiness and deferred core work; it leaves that flag untouched.
+Observation callers pass `method=None`, selecting that policy inside
+`gpcam_update_acquisition_model()` only after eligibility checks.
+Ineligible updates do not evaluate cadence or change deferred-training flags.
+`defer_updates=True` records without model updates so callers can perform
+bookkeeping and explicitly invoke that update later. Core uses this for queue
+deferral and does not train a new acquisition phase while paused or already done.
+Direct callers must initialize the model and synchronize shared access. Errors
+propagate; if training fails after recording, retry preparation or ask rather
+than submitting the same observation again. `gpcam_update_acquisition_model()` is
+idempotent and can retry preparation without duplicating observations or phantoms.
+The collectors/processors no longer take `gpcam_initialized`.
+
 Acquisition readiness is retained across pause/resume and invalidated by model
 reconstruction or dataset replacement. Resume and already-completed runs do not
 trigger unconditional training. Each acquisition dispatch requests one point,
 adds its placeholder, and trains locally, then returns to result collection.
 Collected acquisition results retain the global-training interval and deferred
 global-training bookkeeping; intervening results use local training. Pausing
-drains outstanding results but does not start new work or initial transition
-training. Cancellation and measurement failure exit scheduling.
+drains outstanding results without starting new work; eligible nondeferred results
+still train, including the first acquisition transition. Cancellation and measurement
+failure exit scheduling; an explicitly submitted result still follows the shared
+model-update policy.
 
 In grid mode it returns up to `n` distinct cells whose result is missing or whose
 completed-observation count is below `miniter`, excluding pending cells. Pending
 positions reserve their nearest cell within the shared grid-matching tolerance.
+`Gp.gridsearch_nearest_indices(position, tolerance=0.1)` returns an index tuple
+or `None` when any coordinate has no match. Tolerance is an inclusive fraction
+of local axis spacing; singleton axes require exact matches. Malformed/nonfinite
+positions, invalid tolerances, and invalid axes raise exceptions. All axes are
+validated even if an earlier coordinate has no match. Selection skips unmatched
+pending positions without reserving a cell, but their trials still prevent
+completion. Validation errors propagate through selection and submission.
 Candidates are ranked across the whole grid by lowest `n_iter` first. Among
 equal-count candidates, the cursor breaks ties by cyclic distance in C-order
 flattened cell numbering. Lower-count cells therefore take precedence regardless
@@ -378,6 +514,30 @@ conflicting or finished IDs cannot be registered again. Multiple trials may
 share a requested position and complete independently. The stored position is
 the requested position; a completed record can contain the measured position.
 
+`Gp.cancel_trial(trial_id)` retires a registration and returns its `PendingTrial`,
+or `None` for an unknown/already-finished ID. In GP mode it refreshes real data to
+remove the cancelled phantom, then restores remaining phantoms under the shared
+initial-data guard. It does not train or refresh prediction/plot outputs. Cancelled
+trials do not consume the budget: `gp_iteration` becomes completed observations
+plus remaining pending registrations. Grid observations/counts and cursor stay
+unchanged. A late result for a cancelled identity is ignored.
+Core callers own synchronization and pending-file persistence; ROADMAP retains
+its lock, logging, and pending save around the core operation. Cancellation does
+not stop or join measurement workers or physical experiments. Model errors
+propagate after retirement without rollback; no pending snapshot is saved by the
+ROADMAP wrapper if model refresh fails.
+
+`Gp.notify_in_flight(trial_id, params)` registers or replays pending work using
+optimized parameter names. Matching replay keeps the same pending record and
+storage label; conflicting positions, finished IDs, and missing/nonfinite values
+are rejected. Existing GP model data and eligible phantoms are refreshed without
+training or prediction/plot outputs. `gp_iteration` becomes real observations
+plus pending registrations, so replay does not double-count budget usage. Before
+initialization, only registration/accounting occurs; no model or worker is created.
+Grid observations and cursor stay unchanged. Core callers synchronize and save;
+ROADMAP retains its lock, success log, and subsequent pending-file save. A model
+error propagates after registration, leaving the identity available for retry.
+
 `work_on_iteration()` registers a core trial before starting its worker and
 puts `trial_id` in the measurement entry. Custom `do_measurement()` overrides
 must retain that field when posting results. Direct calls to
@@ -409,8 +569,15 @@ Restoring registrations does not recreate hardware jobs or measurement threads.
 Core needs outstanding results delivered by the experiment integration; ROADMAP
 continues accepting Protocol Studio's `notify_in_flight` replay idempotently.
 Model initialization restores pending-point placeholders before acquisition,
-using core's batch strategy or ROADMAP's sequential strategy. No placeholders
-are added until real GP observations exist.
+using batch restoration for both core and ROADMAP. All phantom means are
+evaluated against the same pre-append model and appended together. No placeholders
+are added until real GP observations exist and the initial-data quota is met.
+This guard is enforced by `Gp.gpcam_phantom_tell()` itself, including direct
+calls; insufficient data cause a no-op without prediction or model updates.
+The former `sequential` preparation option has been removed. Batch restoration
+can change ROADMAP predictions compared with its former sequential policy:
+fvGP's default prior mean depends on the current dataset, including phantoms.
+Consequently, the two policies are not generally numerically equivalent.
 
 New gpCAM streams include `trial_id`, and full-dataset replacement records must
 include distinct nonempty trial IDs. Saved streams without IDs are not supported.

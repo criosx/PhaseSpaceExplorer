@@ -57,7 +57,7 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
                               restart=True, gpcam_init_dataset_size=quota)
                 with patch('pse.gp.GPOptimizer.posterior_mean') as mean, \
                         patch('pse.gp.GPOptimizer.posterior_covariance') as covariance, \
-                        patch.object(restored, 'gpcam_add_pending_observations') as pending, \
+                        patch.object(restored, 'gpcam_phantom_tell', wraps=restored.gpcam_phantom_tell) as pending, \
                         patch.object(restored, 'gpcam_prediction') as predict, \
                         patch.object(restored, 'gpcam_train') as train:
                     restored.initialize()
@@ -70,7 +70,8 @@ class TestPendingRestart(RestartFixtures, unittest.TestCase):
                         ask.assert_not_called()
                     mean.assert_not_called()
                     covariance.assert_not_called()
-                    pending.assert_not_called()
+                    pending.assert_called_once()
+                    np.testing.assert_array_equal(pending.call_args.args[0], [[.5]])
                     predict.assert_not_called()
                     train.assert_not_called()
                 self.assertIs(restored.my_ae, model)

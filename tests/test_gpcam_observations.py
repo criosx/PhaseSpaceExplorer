@@ -51,14 +51,15 @@ class TestGpCAMObservations(unittest.TestCase):
                 gp.gpcam_init_ae()
                 gp.gpcam_record_observation(self.observation(0., 3., 'first'))
                 mean = gp.my_ae.posterior_mean(np.array([[1.]]))['m(x)']
-                gp.gpcam_add_pending_observations([[1.]])
+                gp.gpcam_init_dataset_size = len(gp.gpCAMstream)
+                gp.gpcam_phantom_tell([[1.]])
                 np.testing.assert_array_equal(gp.my_ae.x_data, [[0.], [1.]])
                 np.testing.assert_allclose(
                     np.asarray(gp.my_ae.y_data).reshape(-1), [3., np.asarray(mean).item()])
                 self.assertEqual(len(gp.gpCAMstream), 1)
                 self.assertEqual(gp.gp_iteration, 1)
                 gp.gp_iteration = 20
-                gp.gpcam_record_observation(self.observation(.5, 4., 'second'))
+                gp.gpcam_record_observation(self.observation(.5, 4., 'second'), defer_updates=True)
 
                 np.testing.assert_array_equal(gp.my_ae.x_data, [[0.], [.5]])
                 np.testing.assert_array_equal(np.asarray(gp.my_ae.y_data).reshape(-1), [3., 4.])
@@ -77,13 +78,13 @@ class TestGpCAMObservations(unittest.TestCase):
             'third': PendingTrial(np.array([1.])),
         }
 
-        # Even with a result queued locally, broker submissions retain their
-        # own policy rather than adopting the core collector's queue deferral.
+        # A populated queue alone does not defer broker submissions:
+        # only an explicitly supplied has_pending_results callback can do so.
         gp.measurement_results_queue.put(self.observation(0., 99., 'unrelated'))
         gp.submit_result('first', 3., None)
 
         self.assertEqual(set(gp._in_flight), {'second', 'third'})
-        self.assertEqual(gp.gp_iteration, 1)
+        self.assertEqual(gp.gp_iteration, 3)
         self.assertEqual(gp.task_dict['progress'], '25.00%')
         self.assertEqual(gp.gpCAMstream.iloc[0]['variance'], gp.signal_estimate * 1e-6)
         self.assertEqual(gp.gpCAMstream.iloc[0]['itlabel'], 0)
@@ -94,7 +95,7 @@ class TestGpCAMObservations(unittest.TestCase):
 
         effects.reset_mock()
         def check_training_status(method):
-            self.assertEqual(gp.task_dict['status'], 'retraining')
+            self.assertEqual(gp.task_dict['status'], 'running')
         gp.gpcam_train.side_effect = check_training_status
         gp.submit_result('second', 4., .02)
 

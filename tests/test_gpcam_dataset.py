@@ -49,7 +49,8 @@ class TestGpCAMDataset(unittest.TestCase):
             'trial_id': 'old',
         })
         gp.gpCAMstream['hy0'] = 8.
-        gp.gpcam_add_pending_observations([[1., 1.]])
+        gp.gpcam_init_dataset_size = len(gp.gpCAMstream)
+        gp.gpcam_phantom_tell([[1., 1.]])
         gp._in_flight = {'pending': PendingTrial(np.array([1., 1.]), 'pending')}
         optimizer = gp.my_ae
 
@@ -93,7 +94,8 @@ class TestGpCAMDataset(unittest.TestCase):
         gp, _ = self.make_gp()
         gp.gpcam_init_ae()
         gp.gpcam_replace_dataset(DATA)
-        gp.gpcam_add_pending_observations([[1., 1.]])
+        gp.gpcam_init_dataset_size = len(gp.gpCAMstream)
+        gp.gpcam_phantom_tell([[1., 1.]])
         hyperparameters = np.array([2., .4, .6])
         gp.my_ae.set_hyperparameters(hyperparameters)
         optimizer = gp.my_ae
@@ -138,7 +140,8 @@ class TestGpCAMDataset(unittest.TestCase):
                 hyperparameters = np.array([2., .4, .6])
                 if with_data:
                     gp.gpcam_replace_dataset(DATA)
-                    gp.gpcam_add_pending_observations([[1., 1.]])
+                    gp.gpcam_init_dataset_size = len(gp.gpCAMstream)
+                    gp.gpcam_phantom_tell([[1., 1.]])
                     gp.my_ae.set_hyperparameters(hyperparameters)
                 else:
                     gp.my_ae.init_hyperparameters = hyperparameters.copy()
@@ -185,6 +188,9 @@ class TestGpCAMDataset(unittest.TestCase):
         gp, effects = self.make_gp(broker_worker.PSEPointService)
         pending = {'a': np.array([.25, .5]), 'b': np.array([.5, .25])}
         gp._in_flight = {key: PendingTrial(position) for key, position in pending.items()}
+        registry = gp._in_flight
+        records = dict(registry)
+        gp._acquisition_ready = True  # Replacement must invalidate this without forcing the update.
 
         def train(method):
             self.assertEqual(gp.task_dict['status'], 'retraining')
@@ -192,34 +198,52 @@ class TestGpCAMDataset(unittest.TestCase):
 
         gp.gpcam_train.side_effect = train
 
-        gp.retrain(DATA)
+        with patch.object(gp, 'gpcam_update_acquisition_model', wraps=gp.gpcam_update_acquisition_model) as update:
+            gp.replace_data_and_retrain(DATA)
 
+        update.assert_called_once_with(refresh_data=False)
+        self.assertIs(gp._in_flight, registry)
         self.assertEqual([c[0] for c in effects.mock_calls], [
-            'tell', 'mean', 'tell', 'mean', 'tell', 'gpcam_train',
+            'tell', 'mean', 'tell', 'gpcam_train',
             'gpcam_prediction', 'plot_results', 'results_io',
             'trials_in_flight_save_to_file'])
         self.assertEqual(gp.task_dict['status'], 'running')
         self.assertEqual(gp.gp_iteration, 2)
         self.assertEqual(set(gp._in_flight), set(pending))
         for name in pending:
+            self.assertIs(gp._in_flight[name], records[name])
             np.testing.assert_array_equal(gp._in_flight[name].position, pending[name])
         self.assertEqual(gp.my_ae.tell.call_args_list[0].kwargs, {'append': False})
-        for item, position in zip(gp.my_ae.tell.call_args_list[1:], pending.values()):
-            np.testing.assert_array_equal(item.args[0], [position])
-            self.assertEqual(item.kwargs, {'append': True})
+        self.assertEqual(len(gp.my_ae.tell.call_args_list), 2)
+        item = gp.my_ae.tell.call_args_list[1]
+        np.testing.assert_array_equal(item.args[0], list(pending.values()))
+        self.assertEqual(item.kwargs, {'append': True})
         gp.gpcam_refresh_outputs.assert_not_called()
         self.assertFalse(any(col.startswith('hy') for col in gp.gpCAMstream.columns))
 
     def test_roadmap_small_and_empty_datasets_skip_training_but_still_save(self):
-        for points in (DATA[:1], []):
-            with self.subTest(points=points):
+        for points, status in ((points, status) for points in (DATA[:1], [])
+                               for status in ('running', 'paused')):
+            with self.subTest(points=points, status=status):
                 gp, _ = self.make_gp(broker_worker.PSEPointService)
+                gp.task_dict['status'] = status
+                gp._paused = status == 'paused'
                 gp._in_flight = {'pending': PendingTrial(np.array([.5, .5]))}
+                registry = gp._in_flight
+                pending = registry['pending']
                 if not points:
                     gp.gpcam_init_ae()
 
-                gp.retrain(points)
+                with patch.object(gp, 'gpcam_update_acquisition_model', wraps=gp.gpcam_update_acquisition_model) as update, \
+                        patch.object(broker_worker.logger, 'exception') as failure:
+                    gp.replace_data_and_retrain(points)
 
+                update.assert_called_once_with(refresh_data=False)
+                self.assertIs(gp._in_flight, registry)
+                self.assertIs(gp._in_flight['pending'], pending)
+                failure.assert_not_called()
+                self.assertEqual(gp.task_dict['status'], status)
+                self.assertEqual(gp._paused, status == 'paused')
                 self.assertEqual(len(gp.gpCAMstream), len(points))
                 self.assertEqual(gp.gp_iteration, len(points))
                 self.assertIn('pending', gp._in_flight)
@@ -230,6 +254,7 @@ class TestGpCAMDataset(unittest.TestCase):
                 gp.gpcam_train.assert_not_called()
                 gp.gpcam_prediction.assert_not_called()
                 gp.gpcam_refresh_outputs.assert_not_called()
+                gp.plot_results.assert_not_called()
                 gp.results_io.assert_called_once_with()
                 gp.trials_in_flight_save_to_file.assert_called_once_with()
 
@@ -238,9 +263,10 @@ class TestGpCAMDataset(unittest.TestCase):
         gp.gpcam_init_ae()
         gp.gpcam_replace_dataset(DATA)
         gp._in_flight = {'a': PendingTrial(np.array([.25, .5])), 'b': PendingTrial(np.array([.5, .25]))}
-        gp.gpcam_add_pending_observations([trial.position for trial in gp._in_flight.values()])
+        gp.gpcam_init_dataset_size = len(gp.gpCAMstream)
+        gp.gpcam_phantom_tell([trial.position for trial in gp._in_flight.values()])
 
-        gp.retrain([])
+        gp.replace_data_and_retrain([])
 
         self.assertIsNone(gp.my_ae.x_data)
         self.assertEqual(set(gp._in_flight), {'a', 'b'})
@@ -257,7 +283,7 @@ class TestGpCAMDataset(unittest.TestCase):
 
         self.assertEqual(set(gp._in_flight), {'b'})
         self.assertEqual(len(gp.gpCAMstream), 1)
-        self.assertEqual(gp.gp_iteration, 1)
+        self.assertEqual(gp.gp_iteration, 2)
         self.assertEqual(gp.gpCAMstream.iloc[0]['value'], 7.)
         # Below the initial quota, retain pending identity without a phantom.
         np.testing.assert_array_equal(gp.my_ae.x_data, [[.25, .5]])
@@ -269,7 +295,7 @@ class TestGpCAMDataset(unittest.TestCase):
         gp, _ = self.make_gp(broker_worker.PSEPointService)
         gp.gpcam_init_ae()
         gp.gpcam_replace_dataset(DATA)
-        gp.retrain([])
+        gp.replace_data_and_retrain([])
 
         with patch.object(gp.my_ae, 'ask', side_effect=AssertionError('must use initial sampling')):
             trial_id, parameters, context = gp.request_point()
@@ -285,12 +311,14 @@ class TestGpCAMDataset(unittest.TestCase):
         for stage in ('gpcam_train', 'gpcam_prediction', 'plot_results'):
             with self.subTest(stage=stage):
                 gp, _ = self.make_gp(broker_worker.PSEPointService)
+                registry = gp._in_flight
                 getattr(gp, stage).side_effect = RuntimeError(stage + ' failed')
 
                 with self.assertLogs(broker_worker.logger, level='ERROR'):
-                    gp.retrain(DATA)
+                    gp.replace_data_and_retrain(DATA)
 
                 self.assertEqual(gp.task_dict['status'], 'running')
+                self.assertIs(gp._in_flight, registry)
                 self.assertEqual(len(gp.gpCAMstream), 2)
                 gp.gpcam_refresh_outputs.assert_not_called()
                 gp.results_io.assert_called_once_with()
@@ -301,7 +329,7 @@ class TestGpCAMDataset(unittest.TestCase):
         gp.gpcam_replace_dataset = Mock()
         before = gp.results.copy()
 
-        gp.retrain(DATA)
+        gp.replace_data_and_retrain(DATA)
 
         gp.gpcam_replace_dataset.assert_not_called()
         np.testing.assert_array_equal(gp.results, before)
@@ -310,12 +338,14 @@ class TestGpCAMDataset(unittest.TestCase):
     def test_roadmap_reload_failure_propagates_without_training_or_saving(self):
         gp, effects = self.make_gp(broker_worker.PSEPointService)
         gp._in_flight = {'pending': PendingTrial(np.array([.5, .5]))}
+        registry = gp._in_flight
         gp.my_ae.tell.side_effect = RuntimeError('reload failed')
 
         with self.assertRaisesRegex(RuntimeError, 'reload failed'):
-            gp.retrain(DATA)
+            gp.replace_data_and_retrain(DATA)
 
         self.assertEqual([c[0] for c in effects.mock_calls], ['tell'])
+        self.assertIs(gp._in_flight, registry)
         self.assertEqual(len(gp.gpCAMstream), 2)
         self.assertIn('pending', gp._in_flight)
         self.assertEqual(gp.task_dict['status'], 'running')

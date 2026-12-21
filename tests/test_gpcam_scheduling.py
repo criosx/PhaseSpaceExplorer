@@ -52,6 +52,19 @@ class TestGpCAMScheduling(unittest.TestCase):
                 gp.task_dict['paused'] = True
         gp.work_on_iteration = Mock(side_effect=dispatch)
 
+    def test_initial_threshold_at_total_budget_trains_without_further_dispatch(self):
+        gp = self.make_gp(initial=2, total=2, parallel=3)
+        self.complete_on_dispatch(gp)
+        with patch.object(gp, 'ask_points', wraps=gp.ask_points) as ask:
+            self.assertTrue(gp.gpcam_optimization_loop())
+        ask.assert_called_once_with(n=2)
+        self.assertEqual(gp.work_on_iteration.call_count, 2)
+        self.assertEqual(len(gp.gpCAMstream), 2)
+        gp.gpcam_train.assert_called_once_with(method='global')
+        gp.gpcam_refresh_outputs.assert_called_once_with()
+        gp.my_ae.ask.assert_not_called()
+        self.assertTrue(gp.gpcam_is_acquisition_ready())
+
     def test_initial_batch_crosses_quota_and_drains_before_first_training(self):
         gp = self.make_gp(initial=1, total=4)
         self.complete_on_dispatch(gp)
@@ -63,7 +76,7 @@ class TestGpCAMScheduling(unittest.TestCase):
             self.assertTrue(gp.gpcam_optimization_loop())
         self.assertEqual(ask.call_args_list, [call(n=3), call(n=1)])
         self.assertEqual(collect.call_args_list,
-                         [call(gpcam_initialized=False)] * 3 + [call(gpcam_initialized=True)])
+                         [call()] * 4)
         self.assertEqual(observed_at_train, [('global', 3), ('local', 3), ('global', 4)])
         gp.my_ae.ask.assert_called_once()
         self.assertEqual(gp.my_ae.ask.call_args.kwargs['n'], 1)
@@ -141,7 +154,8 @@ class TestGpCAMScheduling(unittest.TestCase):
         gp.register_trial([.3])
         gp.gp_iteration = 3
         # Simulate the placeholders that explicit restart initialization restores.
-        gp.gpcam_add_pending_observations([[.2], [.3]])
+        gp.gpcam_init_dataset_size = len(gp.gpCAMstream)
+        gp.gpcam_phantom_tell([[.2], [.3]])
         model = gp.my_ae
 
         def train(method):

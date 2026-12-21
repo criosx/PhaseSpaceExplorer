@@ -39,6 +39,7 @@ class TestRoadmapSelection(unittest.TestCase):
             dict(trial_id='a', parameters={'x': 0.}, value=1., variance=.1),
             dict(trial_id='b', parameters={'x': .5}, value=2., variance=.1),
         ])
+        service._acquisition_ready = True
 
     def test_below_quota_restart_replay_cancel_and_replacement_skip_phantoms(self):
         """
@@ -56,7 +57,7 @@ class TestRoadmapSelection(unittest.TestCase):
             exp_par=PARAMETERS, storage_path=service.spath, restart=True,
             gpcam_init_dataset_size=2,
         )
-        with patch.object(restarted, 'gpcam_add_pending_observations') as pending, \
+        with patch.object(restarted, 'gpcam_phantom_tell', wraps=restarted.gpcam_phantom_tell) as pending, \
                 patch('pse.gp.GPOptimizer.posterior_mean') as mean, \
                 patch('pse.gp.GPOptimizer.posterior_covariance') as covariance, \
                 patch.object(restarted, 'gpcam_train') as train:
@@ -68,8 +69,8 @@ class TestRoadmapSelection(unittest.TestCase):
             self.assertIsNone(context['uncertainty_at_suggestion'])
             restarted.notify_in_flight('pending', {'x': .5})
             restarted.cancel_trial(new_id)
-            restarted.retrain(data)
-            pending.assert_not_called()
+            restarted.replace_data_and_retrain(data)
+            self.assertEqual(pending.call_count, 3)
             mean.assert_not_called()
             covariance.assert_not_called()
             train.assert_not_called()
@@ -201,7 +202,7 @@ class TestRoadmapSelection(unittest.TestCase):
         self.seed_gp(service)
         with patch.object(service, 'ask_points', return_value={'x': []}), \
                 patch.object(service, 'register_trial') as register, \
-                patch.object(service, '_phantom_tell') as phantom, \
+                patch.object(service, 'gpcam_phantom_tell') as phantom, \
                 patch.object(service, 'trials_in_flight_save_to_file') as save:
             self.assertIsNone(service.request_point())
         register.assert_not_called()
@@ -215,7 +216,7 @@ class TestRoadmapSelection(unittest.TestCase):
         service.my_ae.posterior_covariance = Mock(return_value={'v(x)': [.04]})
         events = Mock()
         with patch.object(service, 'ask_points', wraps=service.ask_points) as ask, \
-                patch.object(service, '_phantom_tell', wraps=service._phantom_tell) as phantom, \
+                patch.object(service, 'gpcam_phantom_tell', wraps=service.gpcam_phantom_tell) as phantom, \
                 patch.object(service, 'register_trial', wraps=service.register_trial) as register, \
                 patch.object(service, 'trials_in_flight_save_to_file',
                              wraps=service.trials_in_flight_save_to_file) as save:
@@ -231,7 +232,7 @@ class TestRoadmapSelection(unittest.TestCase):
                                        uncertainty_at_suggestion=.04))
         np.testing.assert_array_equal(service._in_flight[trial].position, [.75])
         service.gpcam_train.assert_not_called()
-        self.assertFalse(service._acquisition_ready)  # Core scheduler policy stays separate.
+        self.assertTrue(service.gpcam_is_acquisition_ready())
 
 
 class TestBrokerUnavailableSelection(unittest.IsolatedAsyncioTestCase):

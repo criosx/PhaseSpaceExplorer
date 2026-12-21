@@ -43,7 +43,8 @@ class RestartFixtures:
             gp.results_io()
         gp.register_trial([.5], trial_id='pending', itlabel=4)
         if completed and optimizer == 'gpcam':
-            gp.gpcam_add_pending_observations([[.5]])
+            gp.gpcam_init_dataset_size = len(gp.gpCAMstream)
+            gp.gpcam_phantom_tell([[.5]])
             self.assertEqual(len(gp.my_ae.x_data), 3)
             self.assertEqual(gp.gpCAMstream['trial_id'].tolist(), ['real', 'other'])
         gp.trials_in_flight_save_to_file()

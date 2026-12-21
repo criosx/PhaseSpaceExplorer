@@ -46,6 +46,7 @@ class TestGpCAMSampling(unittest.TestCase):
                 'trial_id': str(index),
             }
         gp.gp_iteration = len(positions)
+        gp._acquisition_ready = len(positions) >= gp.gpcam_init_dataset_size
 
     def test_sampler_avoids_supplied_positions_without_registering_or_copying(self):
         gp = self.make_gp()
@@ -177,6 +178,7 @@ class TestGpCAMSampling(unittest.TestCase):
         gp.my_ae.ask.assert_not_called()
         self.seed(gp, [0., .1, .2])
         gp.gp_iteration = 0
+        gp._acquisition_ready = True
         self.assertIs(gp.gpcam_ask_points(n=2), gp.my_ae.ask.return_value)
         self.assertEqual(gp.my_ae.ask.call_args.kwargs['n'], 2)
 

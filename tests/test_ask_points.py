@@ -29,6 +29,8 @@ class TestAskPoints(unittest.TestCase):
         gp.gpcam_init_dataset_size = 0  # Exercise acquisition without an initial phase.
         gp.my_ae = Mock()
         gp.my_ae.ask.return_value = {'x': [[0., .5], [1., 1.]], 'metadata': object()}
+        gp.gpCAMstream.loc[0] = dict(position=np.array([0., 0.]), value=1., variance=.1, trial_id='seed')
+        gp._acquisition_ready = True
         gp.gp_iteration = gp.gpcam_init_dataset_size
         result = gp.ask_points(n=2, bounds=[[-1., 2.], [-2., 3.]])
         self.assertIs(result, gp.my_ae.ask.return_value)

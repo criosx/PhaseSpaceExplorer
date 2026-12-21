@@ -58,6 +58,7 @@ def make_service() -> PSEPointService:
     service._in_flight: dict = {}
     service._finished_trial_ids = set()
     service._grid_cursor = 0
+    service._acquisition_ready = True
     service.exp_par = EXP_PAR
     service.acq_func = MagicMock()
     service.gp_discrete_points = [[0.1, 0.0], [0.2, 0.1], [0.3, 0.2]]

@@ -46,7 +46,8 @@ class TestLoopControl(unittest.TestCase):
         gp.gpcam_replace_dataset([{'trial_id': 'real', 'parameters': {'x': 0.},
                                   'value': 3., 'variance': .1}])
         gp.register_trial([.5], trial_id='pending')
-        gp.gpcam_add_pending_observations([[.5]])
+        gp.gpcam_init_dataset_size = len(gp.gpCAMstream)
+        gp.gpcam_phantom_tell([[.5]])
         gp.my_ae.set_hyperparameters(np.array([2., .4]))
         gp.results_io()
         gp.trials_in_flight_save_to_file()

@@ -319,7 +319,8 @@ class TestInitialization(unittest.TestCase):
         gp.initialize()
         gp.gpcam_replace_dataset([SEED])
         gp.register_trial([.5], trial_id='pending')
-        gp.gpcam_add_pending_observations([[.5]])
+        gp.gpcam_init_dataset_size = len(gp.gpCAMstream)
+        gp.gpcam_phantom_tell([[.5]])
         gp.gp_iteration = 2
         model, queue = gp.my_ae, gp.measurement_results_queue
         gp._hardware_prepared = True
@@ -354,7 +355,7 @@ class TestInitialization(unittest.TestCase):
         gp.gpcam_init_ae()
         gp.gpcam_replace_dataset([SEED])
         gp.register_trial([.5], trial_id='pending')
-        with patch.object(gp, 'gpcam_add_pending_observations', side_effect=RuntimeError('restore failed')):
+        with patch.object(gp, 'gpcam_phantom_tell', side_effect=RuntimeError('restore failed')):
             with self.assertRaisesRegex(RuntimeError, 'restore failed'):
                 gp.initialize()
         self.assertFalse(gp._initialized)

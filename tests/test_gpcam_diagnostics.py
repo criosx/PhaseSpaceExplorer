@@ -56,7 +56,8 @@ class TestGpCAMDiagnostics(unittest.TestCase):
             result = self.observation(.5, 'new')
             gp.register_trial(result['position'], trial_id=result['trial_id'])
             gp.measurement_results_queue.put(result)
-            gp.gpcam_collect_measurement(gpcam_initialized=initialized)
+            gp._acquisition_ready = initialized
+            gp.gpcam_collect_measurement()
 
     def test_records_only_last_row_preserving_measurements_and_other_columns(self):
         gp, effects = self.make_gp()
@@ -132,8 +133,8 @@ class TestGpCAMDiagnostics(unittest.TestCase):
                             self.complete(gp)
                         self.assertEqual(gp.skipped_global_training, stage == 'gpcam_train')
                         gp.gpcam_train.assert_called_once_with(method='global')
-                        gp.results_io.assert_not_called()
-                        gp.trials_in_flight_save_to_file.assert_not_called()
+                        gp.results_io.assert_called_once_with()
+                        gp.trials_in_flight_save_to_file.assert_called_once_with()
                     else:
                         with self.assertLogs(broker_worker.logger, level='ERROR'):
                             self.complete(gp)
@@ -201,7 +202,7 @@ class TestGpCAMDiagnostics(unittest.TestCase):
                 self.assertIsNone(gp.gpCAMstream.iloc[-1]['mutual information'])
                 gp.results_io.assert_called_once_with()
 
-    def test_core_propagates_diagnostics_failure_while_roadmap_still_saves(self):
+    def test_both_save_diagnostics_failure_then_core_raises_and_roadmap_logs(self):
         for cls in (Gp, broker_worker.PSEPointService):
             with self.subTest(cls=cls.__name__):
                 gp, _ = self.make_gp(cls)
@@ -213,8 +214,8 @@ class TestGpCAMDiagnostics(unittest.TestCase):
                 if cls is Gp:
                     with self.assertRaisesRegex(RuntimeError, 'diagnostics failed'):
                         self.complete(gp)
-                    gp.results_io.assert_not_called()
-                    gp.trials_in_flight_save_to_file.assert_not_called()
+                    gp.results_io.assert_called_once_with()
+                    gp.trials_in_flight_save_to_file.assert_called_once_with()
                 else:
                     with self.assertLogs(broker_worker.logger, level='ERROR'):
                         self.complete(gp)
