@@ -30,7 +30,6 @@ import os
 import threading
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
-from uuid import uuid4
 
 import aio_pika
 import numpy as np
@@ -51,10 +50,6 @@ from roadmap_broker_client.topics import (
     CMD_PSE_STOP_CAMPAIGN,
     CMD_PSE_SUBMIT_RESULT,
     PROTOCOL_EXCHANGE,
-    PSE_EXPLORATION_COMPLETED,
-    PSE_EXPLORATION_POINT_COMPLETED,
-    PSE_EXPLORATION_POINT_DISPATCHED,
-    PSE_EXPLORATION_STARTED,
     PSE_EXPLORATION_STOPPED,
     PSE_POINT_SUGGESTED,
     PSE_READY,
@@ -130,10 +125,10 @@ class PSEPointService(Gp):
     """
 
     def __init__(self, constraints: Optional[List[Dict]] = None,
-                 downsample_seed: Optional[int] = None, **gp_kwargs) -> None:
-        self._in_flight: Dict[str, np.ndarray] = {}  # trial_id → position vector
+                 downsample_seed: Optional[int] = None, campaign_id=None, **gp_kwargs) -> None:
         self._lock = threading.Lock()
         self._paused: bool = False
+        self._campaign_id = campaign_id
         self._constraints: List[Dict] = constraints or []
         self._downsample_seed: Optional[int] = downsample_seed
         self.feasible_point_count: Optional[int] = None
@@ -152,24 +147,37 @@ class PSEPointService(Gp):
     # ------------------------------------------------------------------
 
     def initialize(self) -> None:
-        """Initialize the service.  For gpcam, builds the GPOptimizer.
-        For grid, the axes are already set up by Gp.__init__; nothing extra needed.
-        Call once after construction, before registering with the broker worker.
         """
+        Build the passive optimizer and restore placeholders only for retained trials.
+        Grid axes are prepared by construction. Finalize a dropped/fresh pending
+        snapshot only after successful preparation, before publishing readiness.
+
+        :return: no return value
+        """
+        if self._initialized:
+            return
+        if isinstance(self.acq_func, str):
+            # Resolve constructor acquisition names before model preparation.
+            self._acq_func_name = self.acq_func
+            self.acq_func = ACQUISITION_FUNCTIONS.get(self.acq_func, acq_variance_target)
         if self.optimizer == "gpcam":
             if self._constraints:
                 feasible = self._build_feasible_space()
-                self.gp_discrete_points = feasible
-                self.feasible_point_count = len(feasible) if feasible is not None else 0
-                if feasible is not None:
-                    # gp_evaluation_points is built by Gp.__init__ from the full unconstrained
-                    # meshgrid. Overwrite it so prediction and plotting stay within the
-                    # feasible space (mirrors what Gp.__init__ does when discrete points
-                    # are passed at construction time).
-                    self.gp_evaluation_points = np.array(feasible)
-            elif self.gp_discrete_points is not None:
-                self.gp_discrete_points = self._filter_discrete_points()
-            else:
+                # ROADMAP: None means unrestricted candidates elsewhere. Keep an
+                # empty feasible set explicitly empty, and reject it before GP
+                # initialization or service registration instead of falling back
+                # to the unconstrained grid created by Gp.__init__.
+                self.gp_discrete_points = feasible if feasible is not None else []
+                self.feasible_point_count = len(self.gp_discrete_points)
+                self.gp_evaluation_points = np.asarray(self.gp_discrete_points).reshape(
+                    -1, len(self.exp_par)
+                )
+                if self.feasible_point_count == 0:
+                    raise ValueError(
+                        "No feasible candidate points satisfy the ROADMAP constraints "
+                        "on the configured parameter grid. Check bounds, steps, and constraints."
+                    )
+            elif self.gp_discrete_points is None:
                 # No constraints, no discrete points — full unconstrained meshgrid.
                 # Downsample if it exceeds the GP evaluation point limit.
                 n_total = len(self.gp_evaluation_points)
@@ -182,11 +190,16 @@ class PSEPointService(Gp):
                         n_total, len(self.gp_evaluation_points),
                     )
                 self.feasible_point_count = len(self.gp_evaluation_points)
+            # The point service restores placeholders in a batch and does not
+            # count dispatched trials in the active core loop's gp_iteration.
             self.gpcam_init_ae()
+            self.gpcam_phantom_tell(np.array([pending.position for pending in self._in_flight.values()]))
         elif self.optimizer == "grid":
-            # Total Cartesian product size — PS uses this as max_steps to stop the
-            # campaign automatically once every grid point has been measured.
+            # Advertise candidate-space cardinality. Measurement completion also
+            # depends on miniter and outstanding work in the shared selector.
             self.feasible_point_count = sum(1 for _ in itertools.product(*self.axes))
+        self._finish_restart()
+        self._initialized = True
         logger.info(
             "PSEPointService initialized: optimizer=%s, n_params=%d, feasible=%s",
             self.optimizer,
@@ -199,10 +212,6 @@ class PSEPointService(Gp):
     # ------------------------------------------------------------------
 
     _MAX_GROUP_POINTS = 40_000
-
-    def _filter_discrete_points(self) -> list:
-        """Return gp_discrete_points unchanged (legacy path, no constraints)."""
-        return self.gp_discrete_points
 
     def _build_feasible_space(self) -> Optional[list]:
         """Build the feasible discrete point space from linear constraints.
@@ -353,365 +362,220 @@ class PSEPointService(Gp):
             "_build_feasible_space: %d feasible points from %d groups (%d params).",
             len(points), len(group_list), n_opt,
         )
-        return points if points else None
+        # An empty list is a constrained space with no candidates, not a request
+        # to use the unrestricted search space.
+        return points
 
     # ------------------------------------------------------------------
     # Public GP interface (called from PSEBrokerWorker via asyncio.to_thread)
     # ------------------------------------------------------------------
 
-    def request_point(self) -> tuple:
-        """Ask for the next measurement point.
+    def request_point(self, bounds=None) -> Optional[tuple]:
+        """
+        Select and reserve through Gp.request_point() under the service lock.
 
-        For gpcam: uses the GP acquisition function (phantom-tell to block the
-        point for concurrent callers).
-        For grid: steps sequentially through the Cartesian product of axes,
-        skipping points already in-flight.
+        Shared selection governs completed-count initial sampling and lowest-count
+        nonpending grid cells. Core owns guarded phantoms, registration, cursor,
+        and persistence; this adapter constructs parameters/context and logs. Initial
+        suggestions do not insert placeholders. An eligible unprepared model is
+        trained by shared selection before acquisition; ready requests do not retrain.
+        An empty selection returns None without registering, advancing the cursor,
+        inserting a placeholder, or saving. None does not distinguish finished
+        exploration from temporary blocking by pending measurements. Parameters
+        are constructed after core saves the reservation; conversion failures leave
+        the trial pending/persisted and any grid cursor advance intact.
+        :param bounds: (array-like or None, default None) Accepted for base-method compatibility;
+                       ignored in favor of configured ROADMAP bounds or discrete candidates.
 
-        Returns:
-            (trial_id, params_dict) where params_dict maps parameter name → value.
-
-        Raises:
-            RuntimeError: if initialize() has not been called.
+        :return: (tuple or None) Trial ID, parameter-name/value dictionary, and pse_context
+                 dictionary on success, or None when no point is available.
+                 Raises RuntimeError for an unprepared GP; selection errors propagate.
         """
         with self._lock:
-            trial_id = str(uuid4())
-
-            if self.optimizer == "grid":
-                grid = list(itertools.product(*self.axes))
-                in_flight_set = set(
-                    tuple(v.tolist()) for v in self._in_flight.values()
-                )
-                # Find the next grid point not already in-flight.
-                start = self.gpiteration % len(grid)
-                next_point = None
-                for offset in range(len(grid)):
-                    candidate = np.array(grid[(start + offset) % len(grid)])
-                    if tuple(candidate.tolist()) not in in_flight_set:
-                        next_point = candidate
-                        break
-                if next_point is None:
-                    next_point = np.array(grid[start % len(grid)])
-
-            else:
-                if self.my_ae is None:
-                    raise RuntimeError(
-                        "PSEPointService.initialize() must be called before request_point()."
-                    )
-
-                if len(self.gpCAMstream) < self.gpcam_init_dataset_size:
-                    # Initial dataset phase: GP has no tell() yet, so ask() would fail.
-                    # Pick randomly from the feasible set (gp_discrete_points if constraints
-                    # were applied, otherwise gp_evaluation_points), avoiding in-flight points.
-                    init_pool = (
-                        self.gp_discrete_points
-                        if self.gp_discrete_points is not None
-                        else self.gp_evaluation_points
-                    )
-                    in_flight_set = set(
-                        tuple(v.tolist()) for v in self._in_flight.values()
-                    )
-                    next_point = None
-                    for _ in range(20):
-                        idx = np.random.randint(len(init_pool))
-                        candidate = np.array(init_pool[idx])
-                        if tuple(candidate.tolist()) not in in_flight_set:
-                            next_point = candidate
-                            break
-                    if next_point is None:
-                        next_point = np.array(
-                            init_pool[np.random.randint(len(init_pool))]
-                        )
-                    # No phantom-tell here: the GP is uninitialised and posterior_mean
-                    # would also fail.  In-flight tracking via _in_flight is enough.
-                else:
-                    if self.gp_discrete_points is not None:
-                        input_set = self.gp_discrete_points
-                    else:
-                        input_set = np.array(
-                            [(row.lower_opt, row.upper_opt)
-                             for row in self.exp_par.itertuples()]
-                        )
-
-                    ask_result = self.my_ae.ask(
-                        input_set=input_set,
-                        n=1,
-                        method="global",
-                        acquisition_function=self.acq_func,
-                        info=True,
-                    )
-                    next_point = np.array(ask_result["x"][0])
-                    self._phantom_tell(next_point)
-
-            params = {
-                row.name: float(next_point[i])
-                for i, row in enumerate(self.exp_par.itertuples())
-            }
-
-            self._in_flight[trial_id] = next_point
-            self.gpiteration += 1
-            self.iterations_inprogress_save_to_file()
+            bounds = None
+            if self.optimizer == 'gpcam' and self.gp_discrete_points is None:
+                bounds = [(row.lower_opt, row.upper_opt) for row in self.exp_par.itertuples()]
+            reservation = super().request_point(bounds=bounds)
+            if reservation is None:
+                # TODO: None conflates completed exploration with temporary blocking
+                #  by pending trials. Introduce an explicit outcome and broker protocol
+                #  in a future implementation; do not infer retry or shutdown here.
+                return None
+            trial_id, next_point = reservation
+            params = {row.name: float(next_point[i]) for i, row in enumerate(self.exp_par.itertuples())}
 
             # Build pse_context for dm_worker trial records.
-            optimizer = getattr(self, "optimizer", "gpcam")
-            n_training = len(self.gpCAMstream) if optimizer == "gpcam" else 0
             uncertainty: Optional[float] = None
-            if (optimizer == "gpcam"
-                    and getattr(self, "my_ae", None) is not None
-                    and n_training >= self.gpcam_init_dataset_size):
+            if self.gpcam_is_acquisition_ready():
                 try:
-                    v = self.my_ae.posterior_covariance(
-                        next_point.reshape(1, -1), variance_only=True
-                    )["v(x)"]
+                    v = self.gpcam_posterior_variance(next_point)
                     uncertainty = float(np.atleast_1d(v)[0])
                 except Exception:
                     pass
             pse_context = {
-                "acq_func": getattr(self, "_acq_func_name", "unknown"),
-                "training_set_size": n_training,
+                "acq_func": self._acq_func_name,
+                "training_set_size": len(self.gpCAMstream) if self.optimizer == "gpcam" else 0,
                 "uncertainty_at_suggestion": uncertainty,
             }
 
             logger.info("request_point → trial %s  params=%s", trial_id, params)
             return trial_id, params, pse_context
 
-    def submit_result(
-        self, trial_id: str, value: float, variance: Optional[float]
-    ) -> None:
-        """Record a completed trial result and update the model.
+    def submit_result(self, trial_id: str, value: float, variance: Optional[float] = None, *,
+                      result=None, has_pending_results=None) -> None:
+        """
+        Submit through core under the service lock, retaining broker-facing logging.
 
-        For gpcam: updates the GP, re-applies phantom tells, trains if enough data.
-        For grid: writes value into self.results at the grid position; no GP update.
+        Shared submission owns recording, progress, updates, persistence, and plotting.
+        Log model/output issues after GP saves. Invalid grid positions are logged
+        without retiring, saving, plotting, or logging a successful submission.
+        Recording/save errors propagate without rollback, chaining any preceding
+        caught model issue. Core logs unknown/finished IDs once. The passive
+        public return remains None.
+        :param trial_id: (str) Registered trial UUID returned by request_point().
+        :param value: (float) Scalar measurement result.
+        :param variance: (float or None, default None) Variance; None uses signal_estimate * 1e-6.
+        :param result: (dict or None, default None) Optional complete worker record for inherited processors.
+        :param has_pending_results: (callable or None, default None) Forward the optional GP queue-deferral check;
+                                    None retains immediate per-result updates.
 
-        Args:
-            trial_id:  UUID returned by a prior request_point call.
-            value:     Scalar measurement result.
-            variance:  Measurement variance (None → use a small default).
+        :return: no return value
         """
         with self._lock:
-            position = self._in_flight.pop(trial_id, None)
-            if position is None:
-                logger.warning(
-                    "submit_result for unknown trial_id %s — ignoring.", trial_id
-                )
-                return
+            pending = self._in_flight.get(trial_id)
+            requested_position = pending.position if pending is not None else None
+            # Submission now preserves lifecycle status, matching core: training no
+            # longer reports 'retraining' or resets paused/stopping/failure states
+            # to 'running'. Lifecycle owners manage status; explicit dataset
+            # replacement/retraining retains its separate status handling.
+            accepted, issue = super().submit_result(
+                trial_id, value, variance, result=result, has_pending_results=has_pending_results)
 
-            variance = (
-                float(variance)
-                if variance is not None
-                else self.signal_estimate * 1e-6
-            )
-
-            if self.optimizer == "grid":
-                # Find the grid index for this position and store the result.
-                grid = list(itertools.product(*self.axes))
-                pos_tuple = tuple(float(v) for v in position)
-                try:
-                    idx = next(
-                        i for i, pt in enumerate(grid)
-                        if all(abs(a - b) < 1e-9 for a, b in zip(pt, pos_tuple))
-                    )
-                    nd_idx = list(np.ndindex(*self.steplist))[idx]
-                    self.results[nd_idx] = float(value)
-                    self.variances[nd_idx] = variance
-                    self.n_iter[nd_idx] += 1
-                except StopIteration:
-                    logger.warning("submit_result: position %s not found in grid.", position)
-                n = int(np.sum(~np.isnan(self.results)))
-                progress = min(n / max(self.results.size, 1), 1.0)
-                self.task_dict["progress"] = f"{progress * 100:.2f}%"
-                self.results_io()
-                self.iterations_inprogress_save_to_file()
-                self.plot_results()
-                logger.info("submit_result (grid): trial %s  value=%.4g  n=%d", trial_id, value, n)
-                return
-
-            # gpcam path
-            self.gpCAMstream.loc[len(self.gpCAMstream)] = {
-                "parameter names": self.exp_par["name"].to_list(),
-                "position": position,
-                "value": float(value),
-                "variance": variance,
-                "mutual information": None,
-                "itlabel": len(self.gpCAMstream),
-            }
-
-            # Re-initialize with only real data (removes phantom points).
-            self.gpcam_init_ae(just_gpcamstream=True)
-
-            # Re-add phantoms for any remaining in-flight trials.
-            for pos in self._in_flight.values():
-                self._phantom_tell(pos)
-
-            n = len(self.gpCAMstream)
-            if n >= self.gpcam_init_dataset_size:
-                try:
-                    train_every = self.train_global_every or 1
-                    method = "global" if n % train_every == 0 else "local"
-                    self.task_dict["status"] = "retraining"
-                    self.gpcam_train(method=method)
-                    self.gpcam_prediction()
-                    hypars = self.my_ae.get_hyperparameters().tolist()
-                    for i, val in enumerate(hypars):
-                        self.gpCAMstream.at[self.gpCAMstream.index[-1], f"hy{i}"] = val
-                    self.gpCAMstream.at[self.gpCAMstream.index[-1], "mutual information"] = self.mutual_information_gpcam
-                    self.plot_results()
-                except Exception:
-                    logger.exception(
-                        "submit_result: training/plotting failed for trial %s (data still saved)",
-                        trial_id,
-                    )
-                finally:
-                    self.task_dict["status"] = "running"
-
-            progress = min(n / max(self.gpcam_iterations, 1), 1.0)
-            self.task_dict["progress"] = f"{progress * 100:.2f}%"
-
-            self.results_io()
-            self.iterations_inprogress_save_to_file()
-            logger.info(
-                "submit_result: trial %s  value=%.4g  n=%d", trial_id, value, n
-            )
+            if issue is not None and issue.code == 'model_update_failed':
+                error = issue.error
+                logger.error('submit_result: training/plotting failed for trial %s (data still saved)',
+                             trial_id, exc_info=(type(error), error, error.__traceback__))
+            elif issue is not None and issue.code == 'invalid_grid_position':
+                position = result['position'] if result is not None else requested_position
+                logger.warning('submit_result: position %s not found in grid.', position)
+            if accepted:
+                logged_value = float(np.asarray(result['value'] if result is not None else value).item())
+                if self.optimizer == 'grid':
+                    logger.info('submit_result (grid): trial %s  value=%.4g  progress=%s',
+                                trial_id, logged_value, self.task_dict['progress'])
+                else:
+                    logger.info('submit_result: trial %s  value=%.4g  n=%d',
+                                trial_id, logged_value, len(self.gpCAMstream))
 
     def cancel_trial(self, trial_id: str) -> None:
-        """Discard an in-flight trial without updating the GP model."""
+        """
+        Cancel and persist through core under the service lock, retaining logging.
+
+        Core refreshes model data without training or stopping experiments. Unknown
+        IDs are logged as no-ops; model/save failures propagate without rollback.
+        :param trial_id: (str) Identity of the pending registration to cancel.
+
+        :return: no return value
+        """
         with self._lock:
-            position = self._in_flight.pop(trial_id, None)
-            if position is None:
+            trial = super().cancel_trial(trial_id)
+            if trial is None:
                 logger.debug("cancel_trial for unknown trial_id %s — ignoring.", trial_id)
                 return
-            # Rebuild phantom tells without this point.
-            self.gpcam_init_ae(just_gpcamstream=True)
-            for pos in self._in_flight.values():
-                self._phantom_tell(pos)
-            self.iterations_inprogress_save_to_file()
             logger.info("cancel_trial: trial %s discarded.", trial_id)
 
     def notify_in_flight(self, trial_id: str, params: dict) -> None:
-        """Re-populate an in-flight entry after PSE restart.
+        """
+        Replay an external pending trial through core under the service lock.
 
         PS calls this for every trial that was in-flight when PSE crashed.
-        PSE does not re-ask the GP; it just registers the position so
-        submit_result / cancel_trial can find it later.
+        Core registers, refreshes, and saves pending state without asking, training,
+        or starting experiments. Log success after core saves the pending snapshot;
+        registration/model/save errors propagate without rollback.
+        :param trial_id: (str) Pending identity to register or idempotently replay.
+        :param params: (dict) Optimized parameter names mapped to requested values.
+
+        :return: no return value
         """
         with self._lock:
-            position = np.array(
-                [params[row.name] for row in self.exp_par.itertuples()]
-            )
-            self._in_flight[trial_id] = position
-            if self.optimizer == "gpcam":
-                # Rebuild phantom tells to include the newly registered position.
-                self.gpcam_init_ae(just_gpcamstream=True)
-                for pos in self._in_flight.values():
-                    self._phantom_tell(pos)
+            super().notify_in_flight(trial_id, params)
             logger.info(
                 "notify_in_flight: trial %s re-registered (%d total in-flight).",
                 trial_id, len(self._in_flight),
             )
-            self.iterations_inprogress_save_to_file()
 
-    def retrain(self, data_points: list) -> None:
-        """Replace the entire GP training set with the provided data points.
+    def replace_data_and_retrain(self, data_points: list) -> None:
+        """
+        Replace the entire GP training set with the provided data points.
 
         Used when PS excludes a trial from the dataset: PS sends the full set
         of included completed trials so PSE can rebuild without the bad point.
 
         Each entry in data_points must have:
+            trial_id:   str                — ID of the completed trial
             parameters: dict[name, value]  — parameter values keyed by name
             value:      float              — scalar result
             variance:   float | None       — measurement variance
 
         In-flight state (_in_flight) is preserved so concurrent trials are
-        not disrupted.  Phantom tells are rebuilt after the GP is reset.
+        not disrupted. The shared updater decides whether to restore phantoms,
+        globally train, and predict; plot only after an eligible update succeeds.
+        Training/output errors are logged before saving. Ineligible updates
+        restore the prior status without plotting.
         Grid optimizer has no GP to retrain — this is a no-op for it.
+        :param data_points: (list of dict) Real observations containing trial_id, parameters,
+                            value, and optional variance; an empty list clears real data.
+
+        :return: no return value
         """
         if self.optimizer != "gpcam":
-            logger.debug("retrain: no-op for optimizer=%r", self.optimizer)
+            logger.debug("replace data and retrain: no-op for optimizer=%r", self.optimizer)
             return
 
         with self._lock:
-            in_flight = dict(self._in_flight)
-
-            # Rebuild gpCAMstream from the provided included set.
-            self.gpCAMstream = self.gpCAMstream.iloc[0:0].copy()
-            for dp in data_points:
-                params = dp.get("parameters", {})
-                position = np.array(
-                    [params.get(row.name, 0.0) for row in self.exp_par.itertuples()]
-                )
-                variance = float(dp.get("variance") or self.signal_estimate * 1e-6)
-                self.gpCAMstream.loc[len(self.gpCAMstream)] = {
-                    "parameter names": self.exp_par["name"].to_list(),
-                    "position": position,
-                    "value": float(dp["value"]),
-                    "variance": variance,
-                    "mutual information": None,
-                    "itlabel": len(self.gpCAMstream),
-                }
-
-            # Re-initialize GP on real data only (removes any prior phantom points).
-            self.gpcam_init_ae(just_gpcamstream=True)
-
-            # Restore in-flight state and rebuild phantom tells.
-            self._in_flight = in_flight
-            for pos in self._in_flight.values():
-                self._phantom_tell(pos)
+            # Dataset replacement belongs to core; pending trials and the
+            # campaign's global-training/output policy remain with this adapter.
+            # Core leaves the live pending registry intact and invalidates readiness.
+            self.gpcam_replace_dataset(data_points)
 
             n = len(self.gpCAMstream)
-            if n >= self.gpcam_init_dataset_size:
-                try:
-                    self.task_dict["status"] = "retraining"
-                    self.gpcam_train(method="global")
-                    self.gpcam_prediction()
+            previous_status = self.task_dict["status"]
+            updated = None
+            try:
+                self.task_dict["status"] = "retraining"
+                updated = self.gpcam_update_acquisition_model(refresh_data=False)
+                if updated:
                     self.plot_results()
-                except Exception:
-                    logger.exception("retrain: training/plotting failed (data saved)")
-                finally:
-                    self.task_dict["status"] = "running"
+            except Exception:
+                logger.exception("retrain: training/plotting failed (data saved)")
+            finally:
+                # Explicit dataset replacement retains its own status policy:
+                # skipped updates preserve prior status; other attempts report running.
+                self.task_dict["status"] = previous_status if updated is False else "running"
 
             self.results_io()
-            self.iterations_inprogress_save_to_file()
+            self.trials_in_flight_save_to_file()
             logger.info(
                 "retrain: GP rebuilt from %d included data points (%d in-flight).",
-                n, len(in_flight),
+                n, len(self._in_flight),
             )
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def iterations_inprogress_save_to_file(self) -> None:
-        """Override: build the in-progress pickle from _in_flight instead of
-        measurement_inprogress (which is only used by the old loop path)."""
-        import pickle
-        from os import path
-        rows = []
-        for trial_id, position in self._in_flight.items():
-            row = {row.name: float(position[i]) for i, row in enumerate(self.exp_par.itertuples())}
-            row["trial_id"] = trial_id
-            rows.append(row)
-        output_df = pd.DataFrame(rows)
-        with open(path.join(self.spath, "results", "current_iterations.pkl"), "wb") as f:
-            pickle.dump(output_df, f)
-
-    def _gp_has_data(self) -> bool:
-        """True once the GP has been tell()-initialised with at least one real measurement."""
-        return len(self.gpCAMstream) >= 1
-
-    def _phantom_tell(self, point: np.ndarray) -> None:
-        """Tell the optimizer about an in-flight point using its posterior mean
-        as a placeholder result.  This prevents duplicate suggestions when
-        multiple channels request points concurrently.
-
-        No-op during the initial dataset phase when the GP has not yet been
-        tell()-initialised (posterior_mean would raise AttributeError).
+    def gpcam_observation_training_policy(self, acquisition_ready):
         """
-        if not self._gp_has_data():
-            return
-        pts = point.reshape(1, -1)
-        pred_mean = np.atleast_1d(self.my_ae.posterior_mean(pts)["m(x)"])
-        pred_var = np.atleast_1d([self.signal_estimate * 1e-7])
-        self.my_ae.tell(pts, pred_mean, pred_var, append=True)
+        Select passive per-result cadence without using core queue-deferral state.
 
+        Shared submission owns model preparation, status, and persistence.
+        The adapter retains locking and error logging.
+        :param acquisition_ready: (bool) Previous readiness; passive cadence is independent of it.
+
+        :return: (tuple[str, bool]) Training method and False to leave skipped_global_training untouched.
+        """
+        method = ('global' if len(self.gpCAMstream) % (self.train_global_every or 1) == 0 else 'local')
+        return method, False
 
 # ---------------------------------------------------------------------------
 # PSEBrokerWorker
@@ -863,7 +727,7 @@ class PSEBrokerWorker:
 
         def _finalize() -> None:
             service.results_io()
-            service.iterations_inprogress_save_to_file()
+            service.trials_in_flight_save_to_file()
             service.plot_results()
 
         try:
@@ -878,12 +742,20 @@ class PSEBrokerWorker:
         logger.info("PSE service finalized for campaign %s.", campaign_id)
 
     async def _handle_configure(self, payload: dict) -> None:
-        """Construct and initialize a new PSEPointService from the broker payload.
-
-        Called when PS sends command.pse.configure in response to start_campaign.
-        Replaces any existing service.  Publishes pse.ready (has_service=True)
-        on success so PS knows it can start sending request_point commands.
         """
+        Construct a passive service with explicit restart and in-flight recovery options.
+        Publish readiness only after successful model preparation and persistence.
+        :param payload: (dict) Campaign configuration with parameter_space, optional restart (default True),
+                        keep_in_flight (default True), and the remaining optimizer settings.
+
+        :return: no return value
+        """
+        if 'resume' in payload:
+            logger.error('configure uses restart for file recovery; resume is reserved for unpausing.')
+            return
+        if not isinstance(payload.get('restart', True), bool) or not isinstance(payload.get('keep_in_flight', True), bool):
+            logger.error('configure restart and keep_in_flight must be booleans.')
+            return
         parameter_space = payload.get("parameter_space")
         if not parameter_space:
             logger.warning("configure received with empty parameter_space — ignoring.")
@@ -923,6 +795,10 @@ class PSEBrokerWorker:
                     campaign_id,
                 )
                 self._service = None
+        if existing is not None and self._on_service_changed is not None:
+            # Keep HTTP status aligned even if replacement initialization fails.
+            # Do not publish ready(False), which would trigger a configure loop.
+            self._on_service_changed(None)
         optimizer = payload.get("optimizer", "gpcam")
         storage_path = payload.get("storage_path") or f"pse_runs/{campaign_id}"
         os.makedirs(storage_path, exist_ok=True)
@@ -939,27 +815,30 @@ class PSEBrokerWorker:
         constraints: List[Dict] = payload.get("constraints") or []
         downsample_seed: Optional[int] = payload.get("downsample_seed")
 
-        service = PSEPointService(
-            constraints=constraints,
-            downsample_seed=downsample_seed,
-            exp_par=exp_par,
-            optimizer=optimizer,
-            acq_func=acq_func,
-            storage_path=storage_path,
-            project_name=payload.get("project_name") or campaign_id,
-            gpcam_iterations=int(payload.get("gpcam_iterations", 50)),
-            gpcam_init_dataset_size=int(payload.get("gpcam_init_dataset_size", 10)),
-            train_global_every=payload.get("train_global_every"),
-            signal_estimate=float(payload.get("signal_estimate", 10.0)),
-            resume=bool(payload.get("resume", True)),
-        )
-        service._campaign_id = campaign_id
         try:
-            await asyncio.to_thread(service.initialize)
-            await asyncio.to_thread(service.iterations_inprogress_save_to_file)
+            # Construction (including disk recovery) and model initialization
+            # both run off the broker event loop. Publish only the ready service.
+            service = await asyncio.to_thread(
+                PSEPointService.create_initialized,
+                campaign_id=campaign_id,
+                constraints=constraints,
+                downsample_seed=downsample_seed,
+                exp_par=exp_par,
+                optimizer=optimizer,
+                acq_func=acq_func,
+                storage_path=storage_path,
+                project_name=payload.get("project_name") or campaign_id,
+                gpcam_iterations=int(payload.get("gpcam_iterations", 50)),
+                gpcam_init_dataset_size=int(payload.get("gpcam_init_dataset_size", 10)),
+                train_global_every=payload.get("train_global_every"),
+                signal_estimate=float(payload.get("signal_estimate", 10.0)),
+                restart=payload.get("restart", True),
+                keep_in_flight=payload.get("keep_in_flight", True),
+            )
+            await asyncio.to_thread(service.trials_in_flight_save_to_file)
         except Exception:
             logger.exception(
-                "PSEPointService.initialize() failed for campaign %s.", campaign_id
+                "PSEPointService construction/initialization failed for campaign %s.", campaign_id
             )
             return
 
@@ -989,11 +868,17 @@ class PSEBrokerWorker:
             logger.warning("request_point received but no PSE service is running.")
             return
         if service._paused:
+            # ROADMAP pause gates new requests; it does not cancel a suggestion
+            # already being computed or an experiment managed by Protocol Studio.
             logger.info("request_point received but PSE is paused — ignoring.")
             return
 
         try:
-            trial_id, params, pse_context = await asyncio.to_thread(service.request_point)
+            suggestion = await asyncio.to_thread(service.request_point)
+            if suggestion is None:
+                logger.info("request_point: no point is currently available.")
+                return
+            trial_id, params, pse_context = suggestion
         except Exception:
             logger.exception("PSEPointService.request_point() failed.")
             return
@@ -1008,6 +893,8 @@ class PSEBrokerWorker:
         })
 
     async def _handle_submit_result(self, payload: dict) -> None:
+        # ROADMAP: accept outstanding results even while point generation is
+        # paused, so completed experiments are saved and incorporated into the GP.
         # Full-dataset rebuild path: PS sends {"full_dataset": true, "data_points": [...]}
         # to replace the entire training set (e.g. after excluding a bad trial).
         if payload.get("full_dataset"):
@@ -1023,7 +910,7 @@ class PSEBrokerWorker:
                 len(data_points), campaign_id,
             )
             try:
-                await asyncio.to_thread(service.retrain, data_points)
+                await asyncio.to_thread(service.replace_data_and_retrain, data_points)
             except Exception:
                 logger.exception(
                     "PSEPointService.retrain() failed for campaign %s.", campaign_id

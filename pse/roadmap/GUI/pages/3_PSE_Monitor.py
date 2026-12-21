@@ -1,6 +1,6 @@
 """Stripped-down PSE monitor page for service mode.
 
-Connects to the GP server running on DEFAULT_PORT (no subprocess management,
+Connects to the shared configured GP server port (no subprocess management,
 no File System tab required).  Intended for use in process-compose where the
 GP server is a separate service.
 """
@@ -11,24 +11,14 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-
-DEFAULT_PORT = 5025
+from pse.roadmap import streamlit_components as roadmap_components
 
 st.set_page_config(page_title="PSE Monitor", layout="wide")
 st.title("Phase Space Explorer — Monitor")
 
 # ── Connection settings ───────────────────────────────────────────────────────
 
-with st.sidebar:
-    st.header("Connection")
-    port = st.number_input(
-        "GP server port",
-        min_value=1024, max_value=65535,
-        value=DEFAULT_PORT,
-        step=1,
-        format="%d",
-    )
-    st.caption(f"Default port: {DEFAULT_PORT}")
+port = roadmap_components.server_connection()
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -49,8 +39,8 @@ def _fetch_info() -> dict | None:
 
 
 # pse_runs/ is relative to the GP server's working directory (PhaseSpaceExplorer/).
-# This page lives two levels deep (GUI/pages/), so go up two levels to find it.
-_PSE_RUNS_DIR = Path(__file__).parent.parent.parent / "pse_runs"
+# This page lives under pse/roadmap/GUI/pages/; resolve the repository root.
+_PSE_RUNS_DIR = Path(__file__).resolve().parents[4] / "pse_runs"
 
 # Bootstrap storage path on every full page run so the sidebar archive browser
 # is populated immediately rather than waiting for the server_status fragment.

@@ -3,7 +3,16 @@ from pathlib import Path
 import streamlit as st
 
 from roadmap_datamanager.gui import streamlit_components as stc
-from pse import configuration
+from pse import configuration, streamlit_components
+
+if 'pse_jobs_status' not in st.session_state:
+    streamlit_components.start_of_script_business()
+if st.session_state.get('gp_server_port') is not None:
+    streamlit_components.adjust_PSE_status()
+
+if st.session_state.get('pse_jobs_status', 'idle') != 'idle':
+    st.info('Stop PSE before changing project or storage configuration.')
+    st.stop()
 
 cfg = st.session_state.cfg
 

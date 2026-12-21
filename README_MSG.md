@@ -1,4 +1,15 @@
-# PhaseSpaceExplorer — Refactor Context for AI Assistant
+# PhaseSpaceExplorer — Historical ROADMAP Migration Notes
+
+> These are historical proposals for the legacy hardware integration, retained
+> for collaborator context. They are not the current package specification.
+> The core HTTP API remains supported; it is not deprecated. The implemented
+> broker service is a passive point generator, and does not dispatch hardware
+> commands or subscribe to `Task.Completed` as proposed below. Current usage and
+> payloads are documented in [README.md](README.md) and
+> [ROADMAP integrations](pse/roadmap/README.md).
+>
+> The legacy implementation now lives in `pse/roadmap/roadmap.py` and is imported
+> as `from pse.roadmap.roadmap import ROADMAP_Gp`.
 
 ## 1. Core Responsibility
 `PhaseSpaceExplorer` is a Bayesian Gaussian Process (gpCAM) optimization engine that adaptively selects the next experiment parameters to maximize information gain: a Flask `GpServer` manages the GP lifecycle via HTTP, a background thread runs the optimization loop, and `ROADMAP_Gp.do_measurement()` dispatches physical sample prep + QCMD measurement jobs to `lh_manager` via the synchronous `ManagerClient`, blocks until results return, reduces QCMD frequency data to a scalar, and feeds the result back to the GP to propose the next point.

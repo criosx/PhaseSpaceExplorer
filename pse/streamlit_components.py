@@ -1,4 +1,5 @@
 from datetime import datetime
+import json
 import numpy as np
 import os
 import pandas
@@ -27,59 +28,36 @@ def _copy_directory_contents(src_dir: Path, dst_dir: Path):
 
 def adjust_PSE_status():
     """
-    Aligns the Streamlit knowledge of the server status in st.session_state['pse_jobs_status'] with the reality obtained
-    from a server get_status call.
-    :return: (bool) whether to rerun the global Streamlit script
+    Synchronize GUI lifecycle state with the server, including unpaused readiness.
+    Preserve configuration locks until the server reports idle. Request a full
+    rerender when the controls must change; result counts do not determine state.
+    Failures enter a stoppable failed state instead of retaining a pending state.
+    Apply recognized server states on the first successful poll, including idle
+    after an acknowledged start or resumed loop finishes before polling.
+
+    :return: (bool) True when the main Streamlit script should rerun.
     """
     if st.session_state['gp_server_port'] is None:
         return False
 
-    port = st.session_state['gp_server_port']
-    status = communicate_get('/get_status', port).text
-    jstatus = st.session_state['pse_jobs_status']
-
-    if 'failure' in status:
-        st.session_state['pse_jobs_status'] = jstatus
+    try:
+        status = communicate_get('/get_status', st.session_state['gp_server_port']).text
+    except requests.exceptions.RequestException:
+        st.error('PSE status is unavailable. Existing lifecycle controls remain available.')
         return False
+    current = st.session_state['pse_jobs_status']
+    if 'failure' in status:
+        st.error(status)
+        status = 'failed'
 
-    rerun_flag = False
-
-    if jstatus == 'pending PSE startup' or jstatus == 'pending PSE resume':
-        if status == 'running':
-            st.session_state['pse_jobs_status'] = 'running'
-        elif status == 'idle':
-            # Wait in case startup was just initialized and check for status again. Testing this case is needed, if exit
-            # condition is already met at startup (sufficient iterations measured). In this case, the status will not
-            # change to 'running'.
-            st.session_state['update_counter'] += 1
-            if st.session_state['update_counter'] > 1:
-                st.session_state['pse_jobs_status'] = 'idle'
-                # reset optimization start/pause toggles
-                st.session_state['rpse_key'] = str(uuid.uuid4())
-                st.session_state['ppse_key'] = str(uuid.uuid4())
-                st.session_state['update_counter'] = 0
-                rerun_flag = True
-
-    elif jstatus == 'pending PSE pause':
-        if status == 'idle':
-            st.session_state['pse_jobs_status'] = 'paused'
-
-    elif jstatus == 'pending PSE shutdown':
-        if status == 'idle':
-            st.session_state['pse_jobs_status'] = 'idle'
-
-    # catches reruns of Streamlit scripts while the server continues in the background
-    elif jstatus == 'idle' and status == 'running':
-        st.session_state['pse_jobs_status'] = 'running'
-
-    elif jstatus == 'running' and status == 'idle':
-        st.session_state['pse_jobs_status'] = 'idle'
-        # reset optimization start/pause toggles
-        st.session_state['rpse_key'] = str(uuid.uuid4())
-        st.session_state['ppse_key'] = str(uuid.uuid4())
-        rerun_flag = True
-
-    return rerun_flag
+    status = {'pausing': 'pending PSE pause', 'stopping': 'pending PSE shutdown'}.get(status, status)
+    if status not in {'idle', 'running', 'paused', 'ready', 'failed',
+                      'pending PSE pause', 'pending PSE shutdown'} or status == current:
+        return False
+    st.session_state['pse_jobs_status'] = status
+    st.session_state['rpse_key'] = str(uuid.uuid4())
+    st.session_state['ppse_key'] = str(uuid.uuid4())
+    return True
 
 
 def clear_project_data(everything=False):
@@ -167,99 +145,110 @@ def pause_pse(port):
     return True
 
 
-def resume_pse(port, **kwargs):
+def resume_pse(port):
     """
-    Resumes the Gaussian Process phase space exploration, PSE (also supports grid search). Results are
-    saved in the pse_dir directory. Returns a success flag.
-    :param port: port number for GP server
-    :param kwargs: (dict) argurments to be passed through to gp.__init__()
-    :return: (Bool) success flag.
+    Unpause the retained optimizer using its unchanged configuration and model.
+    :param port: (int) Port of the running GP server.
+
+    :return: (bool) True if the server accepts resume, False on request failure or refusal.
     """
     try:
-        communicate_post('/resume_pse', port, kwargs)
-    except requests.exceptions.ConnectionError:
+        response = communicate_post('/resume_pse', port, {})
+        response.raise_for_status()
+    except requests.exceptions.RequestException:
         return False
 
-    return True
+    return response.text == 'PSE resumed'
 
 
-"""
-def run_measurement(kwargs):
-    success = streamlit_components.run_pse(**kwargs)
-    if success:
-        st.session_state['job_status'] = 'idle'
-    else:
-        st.session_state['job_status'] = 'failed measurement'
-"""
+def run_optimization_loop(port):
+    """
+    Launch execution on the retained unpaused optimizer without changing configuration.
+    :param port: (int) Port of the GP server.
+
+    :return: (bool) True if the server accepts loop execution, False on request failure or refusal.
+    """
+    try:
+        response = communicate_post('/run_pse', port, {})
+        response.raise_for_status()
+    except requests.exceptions.RequestException:
+        return False
+    return response.text == 'PSE loop started'
 
 
 def run_pse(port, **kwargs):
     """
-    Initializes and runs the Gaussian Process phase space exploration, PSE (also supports grid search). Results are
-    saved in the pse_dir directory. Returns a success flag. Initializes the instrumentation
-    :param port: port number for GP server
-    :param kwargs: (dict) argurments to be passed through to gp.__init__()
-    :return: (Bool) success flag.
+    Start a new optimizer using the selected file recovery and pending-trial policy.
+    :param port: (int) Port of the GP server.
+    :param kwargs: (any) Constructor settings including restart and keep_in_flight.
+
+    :return: (bool) True if the server accepts startup, False on request failure or refusal.
     """
-    '''
-    start = time.time()
-    timeout = 10
-    while True:
-        try:
-            response = communicate_get('/', port)
-            if response.status_code in {200, 404, 405}:  # server is alive
-                break
-        except requests.exceptions.ConnectionError:
-            if time.time() - start > timeout:
-                raise TimeoutError(f"PSE server did not start in time.")
-            time.sleep(0.5)  # try again soon
-    '''
-
     try:
-        communicate_post('/start_pse', port, kwargs)
-    except requests.exceptions.ConnectionError:
+        response = communicate_post('/start_pse', port, kwargs)
+        response.raise_for_status()
+    except requests.exceptions.RequestException:
         return False
+    return response.text == 'PSE started'
 
-    return True
+
+def _prepare_startup_configuration(kwargs, reuse_points=False):
+    """
+    Validate exploration parameter selection and prepare a new-start request.
+    Copy the configuration so dataframe serialization and candidate-file selection
+    never mutate the caller's settings. Detailed optimizer validation remains on the server.
+    :param kwargs: (dict or None) Optional constructor settings containing exp_par for a new start.
+    :param reuse_points: (bool, default False) Load the project's saved evaluation points when True.
+
+    :return: (dict) New constructor payload with exploration parameters serialized as records.
+             Invalid or missing parameter selection raises ValueError.
+    """
+    if not isinstance(kwargs, dict) or kwargs.get('exp_par') is None:
+        raise ValueError('Provide exploration parameters before starting PSE.')
+    try:
+        parameters = pandas.DataFrame(kwargs['exp_par'])
+    except (TypeError, ValueError) as error:
+        raise ValueError('Exploration parameters must be a dataframe or compatible records.') from error
+    if (parameters.empty or 'optimize' not in parameters
+            or not parameters['optimize'].eq(True).any()):
+        raise ValueError('Select at least one parameter to optimize before starting PSE.')
+    payload = dict(kwargs)
+    payload['exp_par'] = parameters.to_dict(orient='records')
+    if reuse_points:
+        payload['gp_discrete_points'] = 'default file'
+    return payload
 
 
 def start_stop_optimization(kwargs=None):
     """
-    Implementatio of the start/stop logic of the PSE exploration.
-    :param kwargs: (dict) argurments to be passed through ultimately to gp.go_pse(). Base parameters are:
-        :opt_acq: (str) the acquisition function of the gp optimizer (None if in grid mode)
-        :client: (str) the optimization client (ROADMAP, test function)
-        :opt_optimizer: (str) optimizer ('grid' or 'gpcam')
-        :init_iter: (int | None) initial (burn in) iterations for gpcam
-        :gp_iter: (int | None) number of iterations for gpcam
-        :parallel_meas: (int) number of parallel measurements to be executed
-        :gp_discrete_points: (np array-like | None) optional discrete evaluation points
-        :storage_path: (str | Path-like) path to PSE storage folder
-        :exp_par: (Pandas dataframe converted to JSON) experimental parameters for the PSE exploration
-        :resume: (bool) whether to resume the PSE exploration (default: True)
-        :project_name: (str) project name
+    Render run/pause controls and submit lifecycle requests to the GP server.
+    GUI unpause explicitly resumes and then launches the loop. If launch fails,
+    retain ready controls for retry or stop without reapplying resume.
+    Startup/runtime failures keep Stop available and configuration locked until
+    the server confirms cleanup. A failed optimizer must stop before a fresh start.
+    Parameter selection is validated and serialized only when an idle optimizer
+    is explicitly started; existing-object lifecycle actions require no kwargs.
+    :param kwargs: (dict or None, default None) Constructor configuration forwarded only to startup,
+                   including exp_par, storage_path, restart, keep_in_flight, and iteration settings.
+
     :return: no return value
     """
-    # validate inputs
-    save_exists = os.path.isfile(os.path.join(st.session_state['pse_dir'], 'evaluation_points.json'))
-    if save_exists:
-        reuse_points = st.checkbox('Reuse saved evaluation points', value=True)
-        if reuse_points:
-            kwargs['gp_discrete_points'] = 'default file'
-
-    if 'exp_par' in kwargs:
-        if isinstance(kwargs['exp_par'], pandas.DataFrame):
-            kwargs['exp_par'] = kwargs['exp_par'].to_dict(orient='records')
-    else:
-        st.error('No experimental optimization parameter provided. This is a script error and should not happen.')
-        st.stop()
-
-    col_opt_5, col_opt_6 = st.columns([1, 1])
     port = st.session_state['gp_server_port']
     jstatus = st.session_state['pse_jobs_status']
+    failed = jstatus == 'failed' or jstatus.startswith('failure')
+    reuse_points = False
+    if jstatus == 'idle':
+        directory = kwargs.get('storage_path') if isinstance(kwargs, dict) else None
+        if directory is None:
+            directory = st.session_state.get('pse_dir')
+        if (isinstance(directory, (str, os.PathLike))
+                and os.path.isfile(os.path.join(directory, 'evaluation_points.json'))):
+            reuse_points = st.checkbox('Reuse saved evaluation points', value=True)
+
+    col_opt_5, col_opt_6 = st.columns([1, 1])
 
     # find presets in case of first run
-    if jstatus == 'running':
+    if jstatus in {'running', 'ready'} or failed:
         rpse_first = True
         ppse_first = False
     elif jstatus == 'paused':
@@ -274,9 +263,17 @@ def start_stop_optimization(kwargs=None):
     ppse_key = st.session_state['ppse_key']
 
     rpse = col_opt_5.toggle('Run PSE', value=rpse_first, key=rpse_key)
-    ppse = col_opt_6.toggle('Pause PSE', disabled=(not rpse), value=ppse_first, key=ppse_key)
+    ppse = col_opt_6.toggle('Pause PSE', disabled=(not rpse or failed), value=ppse_first, key=ppse_key)
 
-    if jstatus == 'running':
+    if failed:
+        st.info('PSE failed. Turn off Run PSE to stop it before starting again.')
+        if not rpse:
+            if stop_pse(port):
+                jstatus = 'pending PSE shutdown'
+            else:
+                jstatus = 'failed'
+                st.error('PSE could not stop. Retry Stop before starting again.')
+    elif jstatus == 'running':
         if not rpse:
             if stop_pse(port):
                 jstatus = 'pending PSE shutdown'
@@ -289,8 +286,13 @@ def start_stop_optimization(kwargs=None):
                 jstatus = 'failure - PSE pause'
     elif jstatus == 'idle':
         if rpse and not ppse:
-            st.session_state['gp_iterations'] = kwargs['gpcam_iterations']
-            if run_pse(port, **kwargs):
+            try:
+                payload = _prepare_startup_configuration(kwargs, reuse_points=reuse_points)
+            except ValueError as error:
+                st.warning(str(error))
+                st.session_state['rpse_key'] = str(uuid.uuid4())
+                return
+            if run_pse(port, **payload):
                 jstatus = 'pending PSE startup'
             else:
                 jstatus = 'failure - PSE startup'
@@ -301,39 +303,62 @@ def start_stop_optimization(kwargs=None):
             else:
                 jstatus = 'failure - PSE shutdown'
         elif not ppse:
-            st.session_state['gp_iterations'] = kwargs['gpcam_iterations']
-            if resume_pse(port, **kwargs):
-                jstatus = 'pending PSE resume'
+            if resume_pse(port):
+                if run_optimization_loop(port):
+                    jstatus = 'pending PSE resume'
+                else:
+                    jstatus = 'ready'
+                    st.error('PSE resumed, but optimization could not restart. Retry or stop PSE.')
             else:
-                jstatus = 'failure - PSE resume'
+                st.error('PSE could not confirm resume. Retry or stop PSE.')
+                st.session_state['ppse_key'] = str(uuid.uuid4())
 
+    elif jstatus == 'ready':
+        if not rpse:
+            jstatus = 'pending PSE shutdown' if stop_pse(port) else 'failure - PSE shutdown'
+        elif ppse:
+            jstatus = 'pending PSE pause' if pause_pse(port) else 'failure - PSE pause'
+        else:
+            st.info('Optimization is ready to run. Retry to continue, or turn off Run PSE to stop.')
+            if st.button('Retry optimization'):
+                if run_optimization_loop(port):
+                    jstatus = 'pending PSE resume'
+                else:
+                    st.error('Optimization could not restart. Retry or stop PSE.')
+
+    previous_status = st.session_state['pse_jobs_status']
     st.session_state['pse_jobs_status'] = jstatus
+    if jstatus != previous_status:
+        st.rerun()
 
 
 def stop_pse(port):
     """
-    Stops the Gaussian Process phase space exploration, PSE (also supports grid search). Results are
-    saved in the pse_dir directory. Returns a success flag. Shuts down the instrumentation.
-    :param port: port number for GP server
-    :return: (Bool) success flag.
+    Request optimizer cleanup and distinguish accepted Stop from HTTP/request failure.
+    :param port: (int) Port of the GP server.
+
+    :return: (bool) True if Stop completed, already completed, or is already in progress.
+             False if cleanup was rejected, failed, or could not be confirmed.
     """
     try:
-        communicate_get('/stop_pse', port)
-    except requests.exceptions.ConnectionError:
+        response = communicate_get('/stop_pse', port)
+        response.raise_for_status()
+    except requests.exceptions.RequestException:
         return False
-
-    return True
+    return response.text in {'PSE stopped', 'PSE was already stopped.', 'PSE is already stopping.'}
 
 
 # --------------  components ---------------------
 def start_of_script_business():
     """
-    Checks the state of session variables at the beginning of the script and initializes them if necessary.
+    Initialize GUI lifecycle state without blocking controls on missing startup folders.
+    Folder setup is needed for new-start settings, not control of an existing optimizer.
+
     :return: no return value
     """
-    if not st.session_state["data_folders_ready"]:
+    if (not st.session_state.get('data_folders_ready', False)
+            and st.session_state.get('pse_jobs_status', 'idle') == 'idle'):
         st.info("Files and Folders not set up. Please visit the File System tab.")
-        st.stop()
 
     if 'pse_jobs_status' not in st.session_state:
         # valid job status values: pending, idle, running, failure, (down)
@@ -368,6 +393,14 @@ def clear_project_data_dialog(everything=False):
 
 @st.fragment(run_every=60)
 def monitor():
+    """
+    Display server lifecycle status, persisted observations, pending trials, and plots.
+    Observation counts describe progress; only server status controls lifecycle state.
+    Grid coordinates come from saved result metadata, falling back to cell indices
+    when metadata is absent. Locally loaded startup parameters are not required.
+
+    :return: no return value
+    """
     # list jobs status
     st.info('Server port: {}'.format(st.session_state['gp_server_port']))
     if adjust_PSE_status():
@@ -376,7 +409,7 @@ def monitor():
 
     # List to store paths to .png files
     png_files = []
-    if st.session_state['pse_dir'] is not None:
+    if isinstance(st.session_state.get('pse_dir'), (str, os.PathLike)):
 
         # List current iterations to be worked on
         ci_path = os.path.join(st.session_state['pse_dir'], 'results', 'current_iterations.pkl')
@@ -394,9 +427,6 @@ def monitor():
             st.text("Finished measurements:")
             st.dataframe(df_res_gpcam, hide_index=False, width='stretch')
 
-            if st.session_state['pse_jobs_status'] == 'running':
-                if df_res_gpcam.shape[0] >= st.session_state['gp_iterations']:
-                    st.session_state['pse_jobs_status'] = 'idle'
         elif os.path.exists(res_path_grid):
             with open(res_path_grid, 'rb') as file:
                 res_grid = pickle.load(file)
@@ -410,41 +440,24 @@ def monitor():
                     var_grid = pickle.load(file)
                 variances = var_grid.flatten()
 
-            opt_pars = pandas.DataFrame(st.session_state['opt_pars'])
-            opt_pars = opt_pars[opt_pars['optimize']]
-            name_pars = opt_pars['name'].tolist()
-
-            if opt_pars.empty:
-                st.info('No optimized parameters.')
-                return
-
-            # List of exploration steps and axes
-            steplist = []
-            axes = []
-            for row in opt_pars.itertuples():
-                steps = int((row.upper_opt - row.lower_opt) / row.step_opt) + 1
-                steplist.append(steps)
-                scale = getattr(row, 'scale', 'linear') or 'linear'
-                if scale == 'log':
-                    axis = list(np.logspace(np.log10(row.lower_opt), np.log10(row.upper_opt), steps))
-                elif scale == 'logistic':
-                    norm = np.arange(1, steps + 1) / (steps + 1)
-                    logit = np.log(norm / (1.0 - norm))
-                    norm_scaled = (logit - logit[0]) / (logit[-1] - logit[0])
-                    axis = list(row.lower_opt + norm_scaled * (row.upper_opt - row.lower_opt))
-                else:
-                    axis = [row.lower_opt + i * row.step_opt for i in range(steps)]
-                axes.append(axis)
-            axes = np.array(axes)
-
-            index_combinations_mapped = np.stack(
-                [axes[j][index_combinations[:, j]] for j in range(index_combinations.shape[1])],
-                axis=-1
-            )
-
-            index_combinations = list(index_combinations_mapped)
-
-            df_res_grid = pandas.DataFrame(index_combinations, columns=[name_pars[i] for i in range(res_grid.ndim)])
+            try:
+                with open(os.path.join(st.session_state['pse_dir'], 'results', 'pse_grid_results.json')) as file:
+                    metadata = json.load(file)
+            except (OSError, ValueError):
+                metadata = {}
+            axes = metadata.get('axes') if isinstance(metadata, dict) else None
+            names = metadata.get('param_names') if isinstance(metadata, dict) else None
+            if (isinstance(axes, list) and len(axes) == res_grid.ndim
+                    and all(isinstance(axis, list) and len(axis) == size
+                            for axis, size in zip(axes, res_grid.shape))
+                    and isinstance(names, list) and len(names) == res_grid.ndim
+                    and all(isinstance(name, str) for name in names)):
+                coordinates = np.stack([np.asarray(axis)[index_combinations[:, i]]
+                                        for i, axis in enumerate(axes)], axis=-1)
+            else:
+                coordinates = index_combinations
+                names = [f'index_{i}' for i in range(res_grid.ndim)]
+            df_res_grid = pandas.DataFrame(coordinates, columns=names)
             df_res_grid["result"] = values
             if variances is not None:
                 df_res_grid["sigma"] = np.sqrt(np.where(variances >= 0, variances, np.nan))
@@ -478,15 +491,15 @@ def monitor():
 
 def pse_directory(identifier:str='PSE', st_directory_identifier:str='pse_dir'):
     """
-    Implements a working directory archival and restoration dialog.
+    Render directory archival and restoration controls while optimization is idle.
+    :param identifier: (string, default "PSE") Prefix used for archive directory names.
+    :param st_directory_identifier: (string, default "pse_dir") Session key holding the optimization directory.
 
-    :param identifier:              (str) The leading string of the name of any archive directory such as 'PSE' or 'SANS
-                                    Optimization Directory'. The archive will then be created with a name that starts
-                                    with that string and adds ' archive' plus any user input.
-    :param st_directory_identifier: (str) The st.session_state key under which the path to the optimizatin directory is
-                                    stored.
-    :return:                        no return value
+    :return: no return value
     """
+    if st.session_state['pse_jobs_status'] != 'idle':
+        st.info('Stop PSE before modifying or restoring the optimization directory.')
+        return
     clear_project_data_dialog(everything=True)
 
     pse_dir = Path(st.session_state[st_directory_identifier]).expanduser().resolve()
@@ -547,6 +560,11 @@ def pse_directory(identifier:str='PSE', st_directory_identifier:str='pse_dir'):
 
 @st.fragment
 def parameter_input():
+    """
+    Render exploration parameters and lock editing while running or paused.
+
+    :return: no return value
+    """
     if st.session_state.configuration_reloaded:
         st.session_state['pse_input_widget_key'] = uuid.uuid4()
         if st.session_state.cfg.pse_opt_pars:
@@ -562,7 +580,7 @@ def parameter_input():
     parameters_edited = st.data_editor(
         df_opt_pars_original,
         key=st.session_state['pse_input_widget_key'],
-        disabled=["_index"],
+        disabled=True if st.session_state['pse_jobs_status'] != 'idle' else ["_index"],
         num_rows='dynamic',
         column_order=["name", "type", "value", "optimize", "lower_opt", "upper_opt",
                       "step_opt"],
@@ -582,15 +600,30 @@ def parameter_input():
     st.session_state['opt_pars'] = parameters_edited
     st.session_state.cfg.pse_opt_pars = parameters_edited.to_dict(orient='records')
 
-def run_control(configuration, gp_discrete_points=None, kwargs=None):
+def run_control(configuration, gp_discrete_points=None, kwargs=None, *, additional_acquisition_functions=()):
     """
-    Implements the run/stop, pause/unpause section of the Streamlit GUI. If the PSE should be carried out over a set of
-    discrete evaluation points, they should be provided.
-    :param kwargs: additional keyword arguments to be passed on to the gp object (for subclassing)
-    :param configuration: the configuration module used for the particular application
-    :param gp_discrete_points: a set of discrete evaluation points
+    Render existing-object lifecycle controls without loading startup configuration.
+    Render settings and restart options only while idle with local configuration
+    available. Parameter validation occurs only on an explicit new Start request.
+    Unsupported saved acquisition names show a warning and default to variance,
+    allowing a supported selection through the normal configuration save path.
+    :param configuration: (module or None) Configuration helpers needed only for editable startup settings.
+    :param gp_discrete_points: (array-like or None, default None) Optional discrete candidate positions.
+    :param kwargs: (dict or None, default None) Constructor overrides for application-specific startup.
+    :param additional_acquisition_functions: (sequence of str, default ()) Extra acquisition names
+                                            appended to the idle GP editor; core choices are unchanged by default.
+
     :return: no return value
     """
+
+    locked = st.session_state['pse_jobs_status'] != 'idle'
+    if locked:
+        st.info('Stop PSE before changing configuration. Resume keeps the current settings and model.')
+        start_stop_optimization()
+        return
+    if st.session_state.get('cfg') is None or not st.session_state.get('data_folders_ready', True):
+        start_stop_optimization(kwargs)
+        return
 
     col_opt_rc3, col_opt_rc4 = st.columns([1, 1])
 
@@ -601,20 +634,28 @@ def run_control(configuration, gp_discrete_points=None, kwargs=None):
         label="optimizer",
         options=opts,
         index=idx,
-        disabled=(st.session_state.pse_jobs_status != 'idle')
+        disabled=locked
     )
     st.session_state.cfg.optimizer = opt_optimizer
 
     if opt_optimizer == 'gpcam':
         gp_iter = col_opt_rc3.number_input('GP iterations', min_value=20, value=st.session_state.cfg.gp_iterations,
-                                         format='%i', step=100)
+                                         format='%i', step=100, disabled=locked)
         init_iter = col_opt_rc3.number_input('Initial Measurments', min_value=1,
-                                           value=st.session_state.cfg.initial_iterations, format='%i', step=1)
+                                           value=st.session_state.cfg.initial_iterations, format='%i', step=1,
+                                           disabled=locked)
         opts = ['variance', 'ucb', 'lcb', 'maximum', 'minimum', 'gradient', 'total correlation', 'expected improvement',
                 'probability of improvement', 'relative information entropy', 'relative information entropy set',
                 'target probability']
-        idx = opts.index(st.session_state.cfg.acquisition_function)
-        opt_acq = col_opt_rc3.selectbox("GP acquisition function", opts, index=idx)
+        opts.extend(name for name in additional_acquisition_functions if name not in opts)
+        saved_acq = st.session_state.cfg.acquisition_function
+        if saved_acq in opts:
+            idx = opts.index(saved_acq)
+        else:
+            st.warning(f'Saved GP acquisition function {saved_acq!r} is not supported by this GUI. '
+                       "Choose a supported function below; the default is 'variance'.")
+            idx = 0
+        opt_acq = col_opt_rc3.selectbox("GP acquisition function", opts, index=idx, disabled=locked)
         st.session_state.cfg.gp_iterations = gp_iter
         st.session_state.cfg.initial_iterations = init_iter
         st.session_state.cfg.acquisition_function = opt_acq
@@ -623,26 +664,31 @@ def run_control(configuration, gp_discrete_points=None, kwargs=None):
         init_iter = None
         gp_iter = None
 
-    opts = ['ROADMAP', 'Test Ackley Function']
-    idx = opts.index(st.session_state.cfg.client)
-    client = col_opt_rc4.selectbox("client", opts, index=idx)
-    st.session_state.cfg.client = client
+    # The core GUI uses its core GP server. Application-specific GUIs select
+    # their own integrations; no legacy client selector is sent to this server.
     parallel_meas = col_opt_rc4.number_input('Parallel measurements', min_value=1,
-                                           value=st.session_state.cfg.parallel_measurements, step=1, format='%i')
+                                           value=st.session_state.cfg.parallel_measurements, step=1, format='%i',
+                                           disabled=locked)
     st.session_state.cfg.parallel_measurements = parallel_meas
+
+    restart = col_opt_rc4.checkbox('Load saved observations on start', value=True, disabled=locked,
+                                   key='pse_restart')
+    keep_in_flight = col_opt_rc4.checkbox('Keep in-flight trials on restart', value=True,
+                                         disabled=locked or not restart, key='pse_keep_in_flight',
+                                         help='Restore pending trial registrations. This does not restart measurement jobs.')
 
     configuration.save_persistent_cfg(st.session_state.cfg)
 
     kwargs2 = {
         'storage_path': str(st.session_state['pse_dir']),
         'acq_func': opt_acq,
-        'client': client,
         'optimizer': opt_optimizer,
         'gp_discrete_points': gp_discrete_points,
         'gpcam_init_dataset_size': init_iter,
         'gpcam_iterations': gp_iter,
         'parallel_measurements': parallel_meas,
-        'resume': True,
+        'restart': restart,
+        'keep_in_flight': keep_in_flight,
         'project_name': st.session_state.cfg.experiment
     }
     if kwargs is None:

@@ -30,10 +30,6 @@ class DataManagerConfig(BaseConfig):
         default = 10,
         metadata={"config_groups": ["pse"]}
     )
-    client: str = field(
-        default = 'Test Ackley Function',
-        metadata={"config_groups": ["pse"]}
-    )
     parallel_measurements: int = field(
         default = 1,
         metadata={"config_groups": ["pse"]}

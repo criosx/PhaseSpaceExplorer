@@ -10,11 +10,11 @@ import uuid
 from pse import configuration
 
 st.write("""
-# QCMD Phase Space Exploration
-Welcome to the QCMD Phase Space Exploration App.
+# Phase Space Explorer
+Configure and monitor Gaussian process optimization and grid-search runs.
 
 ## The App File System
-The Phasespace Explorer uses the ROADMAP datamanager for file storage. See the File System tab.
+Use the File System tab to choose where exploration data is stored.
 """)
 
 st.divider()
@@ -32,7 +32,6 @@ if 'first_intialization' not in st.session_state:
     # force rerendering of toggle widgets
     st.session_state['rpse_key'] = str(uuid.uuid4())
     st.session_state['ppse_key'] = str(uuid.uuid4())
-    st.session_state['update_counter'] = 0
     app_functions_dir = os.path.join(str(Path(__file__).parent), 'pse')
     st.session_state['app_functions_dir'] = app_functions_dir
 
@@ -48,12 +47,11 @@ if 'first_intialization' not in st.session_state:
             "-c",
             (
                 "import sys; "
-                "from pse.standalone_server import StandaloneGpServer; "
-                "StandaloneGpServer().run(int(sys.argv[1]))"
+                "from pse.gp_server import GpServer; "
+                "GpServer().run(int(sys.argv[1]))"
             ),
             str(port),
         ],
         stdout=None,
         stderr=None,
     )
-
