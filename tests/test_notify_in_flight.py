@@ -42,13 +42,16 @@ class TestNotifyInFlight(unittest.TestCase):
         registry, record, model = gp._in_flight, gp._in_flight['one'], gp.my_ae
         gp._acquisition_ready = True
         hyperparameters = model.hyperparameters.copy()
-        with patch.object(gp, 'trials_in_flight_save_to_file') as save:
+        with patch.object(gp, 'trials_in_flight_save_to_file', wraps=gp.trials_in_flight_save_to_file) as save:
             self.assertIsNone(gp.notify_in_flight('one', {'x': .5}))
             gp.notify_in_flight('one', {'x': .5})
             self.assertEqual(gp.gp_iteration, 2)
             gp.notify_in_flight('two', {'x': .5})
             gp.notify_in_flight('two', {'x': .5})
-        save.assert_not_called()
+        self.assertEqual(save.call_count, 4)
+        snapshot = pd.read_pickle(Path(gp.spath) / 'results/current_iterations.pkl')
+        self.assertEqual(snapshot['trial_id'].tolist(), ['one', 'two'])
+        self.assertEqual(snapshot.iloc[0]['storage label'], 'saved-label')
         self.assertIs(gp._in_flight, registry)
         self.assertIs(gp._in_flight['one'], record)
         self.assertEqual(record.itlabel, 'saved-label')
@@ -72,6 +75,8 @@ class TestNotifyInFlight(unittest.TestCase):
         constructor.assert_not_called()
         self.assertIsNone(gp.my_ae)
         self.assertEqual(gp.gp_iteration, 1)
+        snapshot = pd.read_pickle(Path(gp.spath) / 'results/current_iterations.pkl')
+        self.assertEqual(snapshot['trial_id'].tolist(), ['one'])
         gp.initialize()
         self.assertEqual(gp.gp_iteration, 1)
         self.assertIsNone(gp.my_ae.x_data)
@@ -115,6 +120,9 @@ class TestNotifyInFlight(unittest.TestCase):
                 self.assertIs(gp._in_flight['one'], record)
                 self.assertEqual(gp._grid_cursor, 8)
                 self.assertEqual(gp.gp_iteration, 42)
+                snapshot = pd.read_pickle(Path(gp.spath) / 'results/current_iterations.pkl')
+                self.assertEqual(snapshot['trial_id'].tolist(), ['one'])
+                self.assertEqual(snapshot['x'].tolist(), [.5])
                 for actual, expected in zip((gp.results, gp.variances, gp.n_iter), before):
                     np.testing.assert_array_equal(actual, expected)
 
@@ -128,10 +136,12 @@ class TestNotifyInFlight(unittest.TestCase):
         for trial_id, params, error in (('missing', {}, KeyError), ('nan', {'x': np.nan}, ValueError),
                                         ('one', {'x': 1.}, ValueError), ('real', {'x': 0.}, ValueError),
                                         ('finished', {'x': 1.}, ValueError)):
-            with self.subTest(trial_id=trial_id), patch.object(gp, 'gpcam_init_ae') as refresh:
+            with self.subTest(trial_id=trial_id), patch.object(gp, 'gpcam_init_ae') as refresh, \
+                    patch.object(gp, 'trials_in_flight_save_to_file') as save:
                 with self.assertRaises(error):
                     gp.notify_in_flight(trial_id, params)
                 refresh.assert_not_called()
+                save.assert_not_called()
                 self.assertIs(gp._in_flight, registry)
                 self.assertEqual(list(registry), ['one'])
                 self.assertIs(registry['one'], record)
@@ -161,7 +171,7 @@ class TestNotifyInFlight(unittest.TestCase):
                 patch.object(gp, 'trials_in_flight_save_to_file', side_effect=save):
             gp.notify_in_flight('one', {'x': .5})
             gp.notify_in_flight('one', {'x': .5})
-        self.assertEqual(events, ['core', 'log', 'save'] * 2)
+        self.assertEqual(events, ['core', 'save', 'log'] * 2)
         snapshot = pd.read_pickle(Path(gp.spath) / 'results/current_iterations.pkl')
         self.assertEqual(snapshot['trial_id'].tolist(), ['one'])
         self.assertEqual(gp.gp_iteration, 1)
@@ -185,3 +195,34 @@ class TestNotifyInFlight(unittest.TestCase):
                 np.testing.assert_array_equal(gp.my_ae.x_data, [[0.], [.5]])
                 if cls is broker.PSEPointService:
                     self.assertFalse(gp._lock.locked())
+
+    def test_replay_failures_keep_old_snapshot_and_do_not_log_success(self):
+        for cls, stage in ((cls, stage) for cls in (Gp, broker.PSEPointService)
+                           for stage in ('gpcam_init_ae', 'gpcam_phantom_tell', 'replace')):
+            with self.subTest(cls=cls.__name__, stage=stage):
+                gp = self.make_gp(cls)
+                self.seed(gp)
+                gp.register_trial([.5], trial_id='existing')
+                gp.trials_in_flight_save_to_file()
+                filename = Path(gp.spath) / 'results/current_iterations.pkl'
+                before = filename.read_bytes()
+                error = OSError('snapshot failed') if stage == 'replace' else RuntimeError('refresh failed')
+                failure = (patch('pse.gp.os.replace', side_effect=error) if stage == 'replace'
+                           else patch.object(gp, stage, side_effect=error))
+                with failure, patch.object(gp, 'trials_in_flight_save_to_file',
+                                           wraps=gp.trials_in_flight_save_to_file) as save, \
+                        patch.object(broker.logger, 'info') as log:
+                    with self.assertRaises(type(error)) as caught:
+                        gp.notify_in_flight('one', {'x': 1.})
+                self.assertIs(caught.exception, error)
+                self.assertEqual(save.call_count, int(stage == 'replace'))
+                self.assertEqual(filename.read_bytes(), before)
+                self.assertEqual(set(gp._in_flight), {'existing', 'one'})
+                self.assertEqual(gp.gp_iteration, 3)
+                log.assert_not_called()
+                if cls is broker.PSEPointService:
+                    self.assertFalse(gp._lock.locked())
+                record = gp._in_flight['one']
+                gp.notify_in_flight('one', {'x': 1.})
+                self.assertIs(gp._in_flight['one'], record)
+                self.assertEqual(pd.read_pickle(filename)['trial_id'].tolist(), ['existing', 'one'])

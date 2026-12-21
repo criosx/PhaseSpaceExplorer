@@ -11,7 +11,6 @@ Tests:
                           _handle_submit_result, _handle_cancel_trial,
                           _handle_notify_in_flight), set_service guard,
                           paused flag, emit shape
-  _filter_discrete_points — legacy path preserves supplied points
 """
 
 import threading
@@ -120,30 +119,22 @@ class TestRequestPoint(unittest.TestCase):
         trial_id, _, _ctx = service.request_point()
         assert trial_id in service._in_flight
 
-    def test_gp_request_leaves_grid_cursor_untouched(self):
-        service = make_service()
-        service._grid_cursor = 7
-        service.request_point()
-        assert service._grid_cursor == 7
-
-    def test_phantom_tell_called(self):
-        service = make_service()
-        service.request_point()
-        assert service.my_ae.tell.called
-
-    def test_two_concurrent_requests_call_ask_twice(self):
-        """Each request_point acquires the lock, so two sequential calls both ask."""
-        service = make_service()
-        tid1, _, _ctx1 = service.request_point()
-        tid2, _, _ctx2 = service.request_point()
-        assert tid1 != tid2
-        assert service.my_ae.ask.call_count == 2
-
     def test_raises_if_not_initialized(self):
         service = make_service()
+        optimizer = service.my_ae
+        service.gpcam_posterior_variance = MagicMock()
+        service.gpcam_phantom_tell = MagicMock()
+        service.register_trial = MagicMock()
         service.my_ae = None  # simulate uninitialized
         with self.assertRaisesRegex(RuntimeError, "initialize"):
             service.request_point()
+        optimizer.ask.assert_not_called()
+        service.gpcam_phantom_tell.assert_not_called()
+        service.register_trial.assert_not_called()
+        service.trials_in_flight_save_to_file.assert_not_called()
+        service.gpcam_posterior_variance.assert_not_called()
+        self.assertFalse(service._in_flight)
+        self.assertEqual(service._grid_cursor, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -233,18 +224,6 @@ class TestNotifyInFlight(unittest.TestCase):
         service.notify_in_flight("t1", {"DOPC": 0.1, "DPPC": 0.0})
         assert service.gpcam_init_ae.called
 
-
-# ---------------------------------------------------------------------------
-# _filter_discrete_points legacy path
-# ---------------------------------------------------------------------------
-
-class TestFilterDiscretePoints(unittest.TestCase):
-
-    def test_returns_all_points_unchanged(self):
-        service = make_service()
-        original = list(service.gp_discrete_points)
-        result = service._filter_discrete_points()
-        assert result == original
 
 # ---------------------------------------------------------------------------
 # PSEBrokerWorker — command dispatch (no async loop, no RabbitMQ)

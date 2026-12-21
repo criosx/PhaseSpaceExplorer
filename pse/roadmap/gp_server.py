@@ -1,6 +1,4 @@
-from flask import jsonify
-from flask import Flask
-from flask import abort, request
+from flask import abort, jsonify, request
 from pse.gp_server import GpServer
 from pse.roadmap.broker_worker import PSEBrokerWorker, PSEPointService, ACQUISITION_FUNCTIONS
 import sys

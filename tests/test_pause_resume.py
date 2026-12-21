@@ -332,6 +332,102 @@ class TestGuiResume(unittest.TestCase):
                     self.assertIs(server.gpo, gp)
                     self.assertIs(gp.my_ae, model)
 
+    def test_idle_acquisition_editor_supports_scoped_extras_without_changing_core_choices(self):
+        for extra, selected in (((), 'variance'), (('variance_target',), 'variance_target')):
+            with self.subTest(extra=extra):
+                class Session(dict):
+                    __getattr__ = dict.__getitem__
+                    __setattr__ = dict.__setitem__
+
+                cfg = SimpleNamespace(optimizer='gpcam', gp_iterations=50, initial_iterations=2,
+                                      acquisition_function=selected, parallel_measurements=1,
+                                      experiment='review')
+                st = Mock()
+                st.session_state = Session(cfg=cfg, pse_jobs_status='idle', pse_dir='/tmp/pse-review')
+                left, right = Mock(), Mock()
+                choices = []
+
+                def select(label, options, index, **kwargs):
+                    if label == 'GP acquisition function':
+                        choices.extend(options)
+                    return options[index]
+
+                left.selectbox.side_effect = select
+                left.number_input.side_effect = lambda *args, **kwargs: kwargs['value']
+                right.number_input.return_value = 1
+                right.checkbox.side_effect = [True, False]
+                st.columns.return_value = [left, right]
+                controls = self.load_controls(st=st)
+                submit = Mock()
+                controls.run_control.__globals__['start_stop_optimization'] = submit
+                if extra:
+                    controls.run_control(Mock(), kwargs={'exp_par': PARAMETERS},
+                                         additional_acquisition_functions=extra)
+                else:
+                    controls.run_control(Mock(), kwargs={'exp_par': PARAMETERS})
+                self.assertEqual('variance_target' in choices, bool(extra))
+                self.assertEqual(choices[0], 'variance')
+                self.assertEqual(cfg.acquisition_function, selected)
+                submit.assert_called_once()
+                self.assertEqual(submit.call_args.args[0]['acq_func'], selected)
+                st.warning.assert_not_called()
+
+    def test_unsupported_saved_acquisition_warns_and_allows_supported_selection(self):
+        class Session(dict):
+            __getattr__ = dict.__getitem__
+            __setattr__ = dict.__setitem__
+
+        for saved in ('variance_target', 'unknown_acquisition', None):
+            for selected in ('variance', 'ucb'):
+                with self.subTest(saved=saved, selected=selected):
+                    cfg = SimpleNamespace(optimizer='gpcam', gp_iterations=50, initial_iterations=2,
+                                          acquisition_function=saved, parallel_measurements=1,
+                                          experiment='review')
+                    st = Mock()
+                    st.session_state = Session(cfg=cfg, pse_jobs_status='idle', pse_dir='/tmp/pse-review')
+                    left, right = Mock(), Mock()
+                    def select(label, options, index, **kwargs):
+                        if label == 'GP acquisition function':
+                            self.assertEqual(options[index], 'variance')
+                            self.assertNotIn('variance_target', options)
+                            return selected
+                        return options[index]
+                    left.selectbox.side_effect = select
+                    left.number_input.side_effect = lambda *args, **kwargs: kwargs['value']
+                    right.number_input.return_value = 1
+                    right.checkbox.side_effect = [True, False]
+                    st.columns.return_value = [left, right]
+                    controls = self.load_controls(st=st)
+                    submit = Mock()
+                    controls.run_control.__globals__['start_stop_optimization'] = submit
+                    configuration = Mock()
+                    controls.run_control(configuration, kwargs={'exp_par': PARAMETERS})
+                    st.warning.assert_called_once()
+                    message = st.warning.call_args.args[0]
+                    self.assertIn(repr(saved), message)
+                    self.assertIn('not supported', message)
+                    self.assertIn("default is 'variance'", message)
+                    self.assertEqual(cfg.acquisition_function, selected)
+                    configuration.save_persistent_cfg.assert_called_once_with(cfg)
+                    self.assertEqual(submit.call_args.args[0]['acq_func'], selected)
+
+    def test_nonidle_controls_do_not_replace_unsupported_saved_acquisition(self):
+        for status in ('running', 'paused', 'ready', 'failed'):
+            with self.subTest(status=status):
+                cfg = SimpleNamespace(acquisition_function='variance_target')
+                st = Mock()
+                st.session_state = dict(cfg=cfg, pse_jobs_status=status)
+                controls = self.load_controls(st=st)
+                submit = Mock()
+                controls.run_control.__globals__['start_stop_optimization'] = submit
+                configuration = Mock()
+                controls.run_control(configuration)
+                submit.assert_called_once_with()
+                st.warning.assert_not_called()
+                st.columns.assert_not_called()
+                configuration.save_persistent_cfg.assert_not_called()
+                self.assertEqual(cfg.acquisition_function, 'variance_target')
+
     def test_idle_settings_forward_restart_policy(self):
         """
         Verify idle startup settings build the constructor payload without validating selection yet.
@@ -737,6 +833,7 @@ class TestGuiResume(unittest.TestCase):
                 st.session_state = dict(pse_jobs_status=status, data_folders_ready=status == 'idle', opt_pars=invalid)
                 if status == 'idle':
                     st.session_state['cfg'] = object()
+                    st.session_state['pse_dir'] = Path('/private/tmp/pse-test')
                 controls = self.load_controls(st=st)
                 components = SimpleNamespace(start_of_script_business=controls.start_of_script_business,
                                              monitor=Mock(), pse_directory=Mock(), parameter_input=Mock(),

@@ -65,6 +65,17 @@ class TestRoadmapConstraints(unittest.TestCase):
             self.assertIsNone(service.gp_discrete_points)
             self.assertIsNotNone(service.my_ae)
 
+    def test_explicit_discrete_candidates_survive_initialization_and_restrict_requests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = broker.PSEPointService(
+                exp_par=PARAMETERS, storage_path=directory, restart=False,
+                gp_discrete_points=[[.25], [.75]],
+            )
+            service.initialize()
+            np.testing.assert_array_equal(service.gp_discrete_points, [[.25], [.75]])
+            _, parameters, _ = service.request_point()
+            self.assertIn(parameters['x'], (.25, .75))
+
     def test_http_start_does_not_register_an_infeasible_service(self):
         path = Path(__file__).resolve().parents[1] / 'pse/roadmap/gp_server.py'
         spec = importlib.util.spec_from_file_location('_test_constraint_server', path)

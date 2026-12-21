@@ -20,12 +20,12 @@ PARAMETERS = [dict(name='x', type='parameter', value=0., lower_opt=0.,
 
 
 class TestRoadmapSelection(unittest.TestCase):
-    def make_service(self, optimizer='grid', miniter=2):
+    def make_service(self, optimizer='grid', miniter=2, acq_func='variance'):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         service = broker.PSEPointService(
             exp_par=PARAMETERS, storage_path=directory.name, restart=False,
-            optimizer=optimizer, miniter=miniter, gpcam_init_dataset_size=2,
+            optimizer=optimizer, miniter=miniter, gpcam_init_dataset_size=2, acq_func=acq_func,
         )
         service.initialize()
         service.plot_results = Mock()
@@ -70,7 +70,7 @@ class TestRoadmapSelection(unittest.TestCase):
             restarted.notify_in_flight('pending', {'x': .5})
             restarted.cancel_trial(new_id)
             restarted.replace_data_and_retrain(data)
-            self.assertEqual(pending.call_count, 3)
+            self.assertEqual(pending.call_count, 4)
             mean.assert_not_called()
             covariance.assert_not_called()
             train.assert_not_called()
@@ -79,6 +79,35 @@ class TestRoadmapSelection(unittest.TestCase):
         np.testing.assert_array_equal(restarted.my_ae.x_data, [[0.]])
         saved = pd.read_pickle(Path(restarted.spath) / 'results/current_iterations.pkl')
         self.assertEqual(saved['trial_id'].tolist(), ['pending'])
+
+    def test_initial_requests_delegate_to_phantom_guard_without_predictions(self):
+        for real_count in (0, 1):
+            with self.subTest(real_count=real_count):
+                service = self.make_service('gpcam')
+                if real_count:
+                    service.gpcam_replace_dataset([
+                        dict(trial_id='real', parameters={'x': 0.}, value=1., variance=.1)])
+                with patch.object(service, 'gpcam_phantom_tell',
+                                  wraps=service.gpcam_phantom_tell) as phantom, \
+                        patch.object(service, 'gpcam_posterior_variance') as variance, \
+                        patch.object(service.my_ae, 'posterior_mean') as mean, \
+                        patch.object(service.my_ae, 'posterior_covariance') as covariance, \
+                        patch.object(service.my_ae, 'tell') as tell, \
+                        patch('numpy.random.randint', return_value=2):
+                    trial, parameters, context = service.request_point()
+                phantom.assert_called_once()
+                np.testing.assert_array_equal(phantom.call_args.args[0], [1.])
+                variance.assert_not_called()
+                mean.assert_not_called()
+                covariance.assert_not_called()
+                tell.assert_not_called()
+                service.gpcam_train.assert_not_called()
+                self.assertEqual(parameters, {'x': 1.})
+                self.assertIsNone(context['uncertainty_at_suggestion'])
+                self.assertEqual(context['training_set_size'], real_count)
+                self.assertIn(trial, service._in_flight)
+                snapshot = pd.read_pickle(Path(service.spath) / 'results/current_iterations.pkl')
+                self.assertIn(trial, snapshot['trial_id'].tolist())
 
     def test_selection_registration_and_persistence_remain_inside_lock(self):
         service = self.make_service()
@@ -109,6 +138,34 @@ class TestRoadmapSelection(unittest.TestCase):
         self.assertEqual(snapshot['trial_id'].tolist(), [trial])
         self.assertEqual(snapshot['x'].tolist(), [0.])
         service.gpcam_train.assert_not_called()
+
+    def test_grid_readiness_guard_skips_uncertainty_even_with_retained_gp_state(self):
+        service = self.make_service('grid')
+        service.my_ae = Mock()
+        service._acquisition_ready = True
+        service.gpCAMstream = pd.DataFrame([{'trial_id': 'a'}, {'trial_id': 'b'}])
+        with patch.object(service, 'gpcam_posterior_variance') as variance:
+            trial, parameters, context = service.request_point()
+        self.assertFalse(service.gpcam_is_acquisition_ready())
+        variance.assert_not_called()
+        service.my_ae.posterior_covariance.assert_not_called()
+        self.assertEqual(parameters, {'x': 0.})
+        self.assertEqual(context['training_set_size'], 0)
+        self.assertIsNone(context['uncertainty_at_suggestion'])
+        self.assertIn(trial, service._in_flight)
+        self.assertEqual(service._grid_cursor, 1)
+        snapshot = pd.read_pickle(Path(service.spath) / 'results/current_iterations.pkl')
+        self.assertEqual(snapshot['trial_id'].tolist(), [trial])
+
+    def test_request_context_preserves_configured_acquisition_name(self):
+        for optimizer in ('grid', 'gpcam'):
+            for name in ('variance', 'variance_target', 'unregistered_acquisition'):
+                with self.subTest(optimizer=optimizer, name=name):
+                    service = self.make_service(optimizer, acq_func=name)
+                    trial, _, context = service.request_point()
+                    self.assertEqual(service._acq_func_name, name)
+                    self.assertEqual(context['acq_func'], name)
+                    self.assertIn(trial, service._in_flight)
 
     def test_concurrent_grid_requests_reserve_distinct_cells(self):
         service = self.make_service()
@@ -189,6 +246,79 @@ class TestRoadmapSelection(unittest.TestCase):
         register.assert_not_called()
         save.assert_not_called()
 
+    def test_core_reservation_delegation_keeps_adapter_lock_and_bounds(self):
+        service = self.make_service('gpcam')
+        core_request = Gp.request_point
+
+        def request(instance, *args, **kwargs):
+            self.assertIs(instance, service)
+            self.assertTrue(service._lock.locked())
+            self.assertEqual(kwargs, {'bounds': [(0., 1.)]})
+            return core_request(instance, *args, **kwargs)
+
+        with patch.object(Gp, 'request_point', autospec=True, side_effect=request) as delegated:
+            trial, parameters, _ = service.request_point()
+        delegated.assert_called_once()
+        self.assertEqual(set(parameters), {'x'})
+        self.assertIn(trial, service._in_flight)
+
+    def test_request_bounds_argument_preserves_configured_and_discrete_policies(self):
+        for mode in ('continuous', 'discrete', 'grid'):
+            for call_form in ('omitted', 'positional', 'keyword'):
+                with self.subTest(mode=mode, call_form=call_form):
+                    service = self.make_service('grid' if mode == 'grid' else 'gpcam')
+                    if mode != 'grid':
+                        self.seed_gp(service)
+                        service.my_ae.ask = Mock(return_value={'x': [[1.]]})
+                        if mode == 'discrete':
+                            service.gp_discrete_points = [np.array([0.]), np.array([.5]), np.array([1.])]
+                    caller_bounds = [(-3., 4.)]
+                    core_request = Gp.request_point
+                    with patch.object(Gp, 'request_point', autospec=True, side_effect=core_request) as request:
+                        if call_form == 'omitted':
+                            trial, parameters, _ = service.request_point()
+                        elif call_form == 'positional':
+                            trial, parameters, _ = service.request_point(caller_bounds)
+                        else:
+                            trial, parameters, _ = service.request_point(bounds=caller_bounds)
+                    request.assert_called_once()
+                    self.assertEqual(request.call_args.kwargs,
+                                     {'bounds': [(0., 1.)] if mode == 'continuous' else None})
+                    if mode == 'continuous':
+                        np.testing.assert_array_equal(service.my_ae.ask.call_args.kwargs['input_set'], [[0., 1.]])
+                    elif mode == 'discrete':
+                        self.assertIs(service.my_ae.ask.call_args.kwargs['input_set'], service.gp_discrete_points)
+                    self.assertIn(trial, service._in_flight)
+                    self.assertEqual(parameters, {'x': 0. if mode == 'grid' else 1.})
+
+    def test_parameter_conversion_failure_retains_saved_reservation_and_cursor(self):
+        for optimizer in ('gpcam', 'grid'):
+            with self.subTest(optimizer=optimizer):
+                service = self.make_service(optimizer)
+                if optimizer == 'gpcam':
+                    self.seed_gp(service)
+                    service.my_ae.ask = Mock(return_value={'x': [[.75]]})
+                    service.my_ae.posterior_covariance = Mock()
+                with patch.object(broker, 'float', side_effect=ValueError('bad parameter'), create=True), \
+                        patch.object(service, 'gpcam_phantom_tell', wraps=service.gpcam_phantom_tell) as phantom, \
+                        patch.object(service, 'trials_in_flight_save_to_file',
+                                     wraps=service.trials_in_flight_save_to_file) as save, \
+                        patch.object(broker.logger, 'info') as log:
+                    with self.assertRaisesRegex(ValueError, 'bad parameter'):
+                        service.request_point()
+                self.assertEqual(phantom.call_count, int(optimizer == 'gpcam'))
+                save.assert_called_once_with()
+                self.assertEqual(len(service._in_flight), 1)
+                self.assertEqual(service._grid_cursor, int(optimizer == 'grid'))
+                trial = next(iter(service._in_flight))
+                snapshot = pd.read_pickle(Path(service.spath) / 'results/current_iterations.pkl')
+                self.assertEqual(snapshot['trial_id'].tolist(), [trial])
+                self.assertEqual(snapshot['x'].tolist(),
+                                 service._in_flight[trial].position.tolist())
+                if optimizer == 'gpcam':
+                    service.my_ae.posterior_covariance.assert_not_called()
+                log.assert_not_called()
+
     def test_save_failure_keeps_registered_trial_and_cursor_progress(self):
         service = self.make_service()
         with patch.object(service, 'trials_in_flight_save_to_file', side_effect=OSError('save failed')):
@@ -212,10 +342,20 @@ class TestRoadmapSelection(unittest.TestCase):
     def test_acquisition_keeps_bounds_placeholder_and_context_order_without_training(self):
         service = self.make_service(optimizer='gpcam')
         self.seed_gp(service)
+        service.register_trial([.25], trial_id='pending')
         service.my_ae.ask = Mock(return_value={'x': [[.75]]})
         service.my_ae.posterior_covariance = Mock(return_value={'v(x)': [.04]})
         events = Mock()
-        with patch.object(service, 'ask_points', wraps=service.ask_points) as ask, \
+
+        def convert(value):
+            self.assertTrue(service._lock.locked())
+            events.convert()
+            return float(value)
+
+        with patch.object(broker, 'float', side_effect=convert, create=True), \
+                patch.object(service, 'gpcam_posterior_variance',
+                             wraps=service.gpcam_posterior_variance) as variance, \
+                patch.object(service, 'ask_points', wraps=service.ask_points) as ask, \
                 patch.object(service, 'gpcam_phantom_tell', wraps=service.gpcam_phantom_tell) as phantom, \
                 patch.object(service, 'register_trial', wraps=service.register_trial) as register, \
                 patch.object(service, 'trials_in_flight_save_to_file',
@@ -225,14 +365,41 @@ class TestRoadmapSelection(unittest.TestCase):
                 events.attach_mock(operation, name)
             trial, parameters, context = service.request_point()
         self.assertEqual([event[0] for event in events.mock_calls],
-                         ['ask', 'phantom', 'register', 'save', 'uncertainty'])
+                         ['ask', 'phantom', 'register', 'save', 'convert', 'uncertainty', 'convert'])
         self.assertEqual(ask.call_args, call(n=1, bounds=[(0., 1.)]))
+        variance.assert_called_once()
+        np.testing.assert_array_equal(variance.call_args.args[0], [.75])
+        self.assertEqual(variance.call_args.kwargs, {})
+        self.assertEqual(service.my_ae.posterior_covariance.call_args.kwargs, {'variance_only': True})
         self.assertEqual(parameters, {'x': .75})
         self.assertEqual(context, dict(acq_func='variance', training_set_size=2,
                                        uncertainty_at_suggestion=.04))
+        self.assertEqual(len(service._in_flight), 2)
         np.testing.assert_array_equal(service._in_flight[trial].position, [.75])
         service.gpcam_train.assert_not_called()
         self.assertTrue(service.gpcam_is_acquisition_ready())
+
+    def test_uncertainty_helper_failure_preserves_saved_reservation_and_none_context(self):
+        service = self.make_service('gpcam')
+        self.seed_gp(service)
+        service.my_ae.ask = Mock(return_value={'x': [[.75]]})
+
+        def variance(points):
+            self.assertTrue(service._lock.locked())
+            snapshot = pd.read_pickle(Path(service.spath) / 'results/current_iterations.pkl')
+            self.assertEqual(set(snapshot['trial_id']), set(service._in_flight))
+            raise RuntimeError('variance failed')
+
+        with patch.object(service, 'gpcam_posterior_variance', side_effect=variance) as prediction:
+            trial, parameters, context = service.request_point()
+        prediction.assert_called_once()
+        np.testing.assert_array_equal(prediction.call_args.args[0], [.75])
+        self.assertEqual(parameters, {'x': .75})
+        self.assertEqual(context, dict(acq_func='variance', training_set_size=len(service.gpCAMstream),
+                                       uncertainty_at_suggestion=None))
+        self.assertIn(trial, service._in_flight)
+        service.gpcam_train.assert_not_called()
+
 
 
 class TestBrokerUnavailableSelection(unittest.IsolatedAsyncioTestCase):

@@ -1,6 +1,5 @@
 """Check Flask server wiring without a RabbitMQ connection."""
 
-import asyncio
 import importlib.util
 import json
 from pathlib import Path
@@ -194,6 +193,30 @@ class TestRoadmapBrokerPause(unittest.IsolatedAsyncioTestCase):
         await self.worker._handle_request_point({'campaign_id': 'study'})
         self.worker._emit.assert_awaited_once()
         self.assertEqual(len(self.service._in_flight), 1)
+
+    async def test_failed_replacement_clears_http_service_without_false_ready_and_can_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            payload = {
+                'campaign_id': 'replacement', 'storage_path': directory, 'restart': False,
+                'parameter_space': self.service.exp_par.assign(optimize=True).to_dict(orient='records'),
+                'constraints': [{'terms': {'x': 1.}, 'op': '<=', 'rhs': -1.}],
+            }
+            with self.assertLogs(level='WARNING'):
+                await self.worker._handle_configure(payload)
+                await self.worker._handle_request_point({'campaign_id': 'replacement'})
+            self.assertIsNone(self.worker._service)
+            self.assertIsNone(self.server.gpo)
+            self.assertEqual(self.client.get('/get_status').text, 'idle')
+            self.assertFalse(self.client.get('/get_info').json['has_service'])
+            self.worker._emit.assert_not_awaited()
+
+            payload['constraints'] = []
+            await self.worker._handle_configure(payload)
+            self.assertIs(self.server.gpo, self.worker._service)
+            self.assertIsNot(self.server.gpo, self.service)
+            self.assertEqual(self.client.get('/get_info').json['storage_path'], directory)
+            self.worker._emit.assert_awaited_once()
+            self.assertTrue(self.worker._emit.call_args.args[1]['has_service'])
 
     async def test_outstanding_result_updates_gp_while_paused(self):
         await self.worker._handle_request_point({})

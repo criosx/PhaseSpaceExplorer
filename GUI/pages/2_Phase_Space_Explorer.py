@@ -15,6 +15,9 @@ kwargs = None
 if (st.session_state['pse_jobs_status'] == 'idle'
         and st.session_state.get('data_folders_ready', False)
         and st.session_state.get('cfg') is not None):
+    if st.session_state.get('pse_dir') is None:
+        st.info('Set up project folders in the File System tab before configuring PSE.')
+        st.stop()
     st.write("""
 # Setup
 """)

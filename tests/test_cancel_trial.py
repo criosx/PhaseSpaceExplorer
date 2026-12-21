@@ -59,7 +59,7 @@ class TestCancelTrial(unittest.TestCase):
             self.assertIsNone(gp.cancel_trial('cancel'))
             self.assertIsNone(gp.cancel_trial('unknown'))
         refresh.assert_called_once_with(just_gpcamstream=True)
-        save.assert_not_called()
+        save.assert_called_once_with()
         self.assertIs(gp._in_flight, registry)
         self.assertIs(gp.my_ae, model)
         self.assertEqual(set(registry), {'same-position', 'other'})
@@ -201,3 +201,54 @@ class TestCancelTrial(unittest.TestCase):
         self.assertEqual(gp._in_flight, {})
         gp.gpcam_train.assert_called_once_with(method='global')
         self.assertTrue(gp.gpcam_is_acquisition_ready())
+
+    def test_cancellation_persists_remaining_and_empty_snapshots_for_both_callers(self):
+        for cls, optimizer in ((cls, optimizer) for cls in (Gp, broker.PSEPointService)
+                               for optimizer in ('gpcam', 'grid')):
+            with self.subTest(cls=cls.__name__, optimizer=optimizer):
+                gp = self.make_gp(cls, optimizer=optimizer)
+                gp.register_trial([.5], trial_id='cancel')
+                gp.register_trial([1.], trial_id='pending', itlabel='keep-label')
+                gp.trials_in_flight_save_to_file()
+                gp.cancel_trial('cancel')
+                filename = Path(gp.spath) / 'results/current_iterations.pkl'
+                snapshot = pd.read_pickle(filename)
+                self.assertEqual(snapshot['trial_id'].tolist(), ['pending'])
+                self.assertEqual(snapshot['x'].tolist(), [1.])
+                self.assertEqual(snapshot['storage label'].tolist(), ['keep-label'])
+                gp.cancel_trial('pending')
+                snapshot = pd.read_pickle(filename)
+                self.assertTrue(snapshot.empty)
+                self.assertEqual(snapshot.columns.tolist(), ['x', 'trial_id', 'storage label'])
+                gp.gpcam_train.assert_not_called()
+                gp.plot_results.assert_not_called()
+                gp.gp_hardware_shutdown.assert_not_called()
+
+    def test_cancellation_failures_keep_old_snapshot_and_do_not_log_success(self):
+        for cls, stage in ((cls, stage) for cls in (Gp, broker.PSEPointService)
+                           for stage in ('gpcam_init_ae', 'gpcam_phantom_tell', 'replace')):
+            with self.subTest(cls=cls.__name__, stage=stage):
+                gp = self.make_gp(cls)
+                self.seed(gp)
+                gp.register_trial([.5], trial_id='cancel')
+                gp.register_trial([1.], trial_id='pending')
+                gp.trials_in_flight_save_to_file()
+                filename = Path(gp.spath) / 'results/current_iterations.pkl'
+                before = filename.read_bytes()
+                error = OSError('snapshot failed') if stage == 'replace' else RuntimeError('refresh failed')
+                failure = (patch('pse.gp.os.replace', side_effect=error) if stage == 'replace'
+                           else patch.object(gp, stage, side_effect=error))
+                with failure, patch.object(gp, 'trials_in_flight_save_to_file',
+                                           wraps=gp.trials_in_flight_save_to_file) as save, \
+                        patch.object(broker.logger, 'info') as log:
+                    with self.assertRaises(type(error)) as caught:
+                        gp.cancel_trial('cancel')
+                self.assertIs(caught.exception, error)
+                self.assertEqual(save.call_count, int(stage == 'replace'))
+                self.assertEqual(filename.read_bytes(), before)
+                self.assertEqual(list(gp._in_flight), ['pending'])
+                self.assertIn('cancel', gp._finished_trial_ids)
+                self.assertEqual(gp.gp_iteration, 2)
+                log.assert_not_called()
+                if cls is broker.PSEPointService:
+                    self.assertFalse(gp._lock.locked())

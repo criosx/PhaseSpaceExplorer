@@ -50,10 +50,6 @@ from roadmap_broker_client.topics import (
     CMD_PSE_STOP_CAMPAIGN,
     CMD_PSE_SUBMIT_RESULT,
     PROTOCOL_EXCHANGE,
-    PSE_EXPLORATION_COMPLETED,
-    PSE_EXPLORATION_POINT_COMPLETED,
-    PSE_EXPLORATION_POINT_DISPATCHED,
-    PSE_EXPLORATION_STARTED,
     PSE_EXPLORATION_STOPPED,
     PSE_POINT_SUGGESTED,
     PSE_READY,
@@ -181,9 +177,7 @@ class PSEPointService(Gp):
                         "No feasible candidate points satisfy the ROADMAP constraints "
                         "on the configured parameter grid. Check bounds, steps, and constraints."
                     )
-            elif self.gp_discrete_points is not None:
-                self.gp_discrete_points = self._filter_discrete_points()
-            else:
+            elif self.gp_discrete_points is None:
                 # No constraints, no discrete points — full unconstrained meshgrid.
                 # Downsample if it exceeds the GP evaluation point limit.
                 n_total = len(self.gp_evaluation_points)
@@ -218,10 +212,6 @@ class PSEPointService(Gp):
     # ------------------------------------------------------------------
 
     _MAX_GROUP_POINTS = 40_000
-
-    def _filter_discrete_points(self) -> list:
-        """Return gp_discrete_points unchanged (legacy path, no constraints)."""
-        return self.gp_discrete_points
 
     def _build_feasible_space(self) -> Optional[list]:
         """Build the feasible discrete point space from linear constraints.
@@ -380,75 +370,58 @@ class PSEPointService(Gp):
     # Public GP interface (called from PSEBrokerWorker via asyncio.to_thread)
     # ------------------------------------------------------------------
 
-    def request_point(self) -> Optional[tuple]:
+    def request_point(self, bounds=None) -> Optional[tuple]:
         """
-        Select through Gp.ask_points and reserve one trial under the service lock.
+        Select and reserve through Gp.request_point() under the service lock.
 
         Shared selection governs completed-count initial sampling and lowest-count
-        nonpending grid cells. Keep passive acquisition placeholders, registration,
-        cursor advancement, persistence, and broker context in this wrapper. Initial
+        nonpending grid cells. Core owns guarded phantoms, registration, cursor,
+        and persistence; this adapter constructs parameters/context and logs. Initial
         suggestions do not insert placeholders. An eligible unprepared model is
         trained by shared selection before acquisition; ready requests do not retrain.
         An empty selection returns None without registering, advancing the cursor,
         inserting a placeholder, or saving. None does not distinguish finished
-        exploration from temporary blocking by pending measurements.
+        exploration from temporary blocking by pending measurements. Parameters
+        are constructed after core saves the reservation; conversion failures leave
+        the trial pending/persisted and any grid cursor advance intact.
+        :param bounds: (array-like or None, default None) Accepted for base-method compatibility;
+                       ignored in favor of configured ROADMAP bounds or discrete candidates.
 
         :return: (tuple or None) Trial ID, parameter-name/value dictionary, and pse_context
                  dictionary on success, or None when no point is available.
                  Raises RuntimeError for an unprepared GP; selection errors propagate.
         """
         with self._lock:
-            if self.optimizer == 'gpcam' and self.my_ae is None:
-                raise RuntimeError(
-                    'PSEPointService.initialize() must be called before request_point().'
-                )
             bounds = None
             if self.optimizer == 'gpcam' and self.gp_discrete_points is None:
                 bounds = [(row.lower_opt, row.upper_opt) for row in self.exp_par.itertuples()]
-            suggestions = self.ask_points(n=1, bounds=bounds)
-            if not len(suggestions['x']):
+            reservation = super().request_point(bounds=bounds)
+            if reservation is None:
                 # TODO: None conflates completed exploration with temporary blocking
                 #  by pending trials. Introduce an explicit outcome and broker protocol
                 #  in a future implementation; do not infer retry or shutdown here.
                 return None
-            next_point = np.array(suggestions['x'][0])
-            if self.optimizer == 'gpcam' and self.gpcam_is_acquisition_ready():
-                self.gpcam_phantom_tell(next_point)
-
-            params = {
-                row.name: float(next_point[i])
-                for i, row in enumerate(self.exp_par.itertuples())
-            }
-
-            trial_id = self.register_trial(next_point)
-            if self.optimizer == 'grid':
-                self._grid_cursor += 1
-            self.trials_in_flight_save_to_file()
+            trial_id, next_point = reservation
+            params = {row.name: float(next_point[i]) for i, row in enumerate(self.exp_par.itertuples())}
 
             # Build pse_context for dm_worker trial records.
-            optimizer = getattr(self, "optimizer", "gpcam")
-            n_training = len(self.gpCAMstream) if optimizer == "gpcam" else 0
             uncertainty: Optional[float] = None
-            if (optimizer == "gpcam"
-                    and getattr(self, "my_ae", None) is not None
-                    and self.gpcam_is_acquisition_ready()):
+            if self.gpcam_is_acquisition_ready():
                 try:
-                    v = self.my_ae.posterior_covariance(
-                        next_point.reshape(1, -1), variance_only=True
-                    )["v(x)"]
+                    v = self.gpcam_posterior_variance(next_point)
                     uncertainty = float(np.atleast_1d(v)[0])
                 except Exception:
                     pass
             pse_context = {
-                "acq_func": getattr(self, "_acq_func_name", "unknown"),
-                "training_set_size": n_training,
+                "acq_func": self._acq_func_name,
+                "training_set_size": len(self.gpCAMstream) if self.optimizer == "gpcam" else 0,
                 "uncertainty_at_suggestion": uncertainty,
             }
 
             logger.info("request_point → trial %s  params=%s", trial_id, params)
             return trial_id, params, pse_context
 
-    def submit_result(self, trial_id: str, value: float, variance: Optional[float], *,
+    def submit_result(self, trial_id: str, value: float, variance: Optional[float] = None, *,
                       result=None, has_pending_results=None) -> None:
         """
         Submit through core under the service lock, retaining broker-facing logging.
@@ -461,7 +434,7 @@ class PSEPointService(Gp):
         public return remains None.
         :param trial_id: (str) Registered trial UUID returned by request_point().
         :param value: (float) Scalar measurement result.
-        :param variance: (float or None) Variance; None uses signal_estimate * 1e-6.
+        :param variance: (float or None, default None) Variance; None uses signal_estimate * 1e-6.
         :param result: (dict or None, default None) Optional complete worker record for inherited processors.
         :param has_pending_results: (callable or None, default None) Forward the optional GP queue-deferral check;
                                     None retains immediate per-result updates.
@@ -496,7 +469,7 @@ class PSEPointService(Gp):
 
     def cancel_trial(self, trial_id: str) -> None:
         """
-        Cancel through core under the service lock and persist remaining pending trials.
+        Cancel and persist through core under the service lock, retaining logging.
 
         Core refreshes model data without training or stopping experiments. Unknown
         IDs are logged as no-ops; model/save failures propagate without rollback.
@@ -509,7 +482,6 @@ class PSEPointService(Gp):
             if trial is None:
                 logger.debug("cancel_trial for unknown trial_id %s — ignoring.", trial_id)
                 return
-            self.trials_in_flight_save_to_file()
             logger.info("cancel_trial: trial %s discarded.", trial_id)
 
     def notify_in_flight(self, trial_id: str, params: dict) -> None:
@@ -517,8 +489,8 @@ class PSEPointService(Gp):
         Replay an external pending trial through core under the service lock.
 
         PS calls this for every trial that was in-flight when PSE crashed.
-        Core registers and refreshes pending model state without asking, training,
-        or starting experiments. Log success before saving the pending snapshot;
+        Core registers, refreshes, and saves pending state without asking, training,
+        or starting experiments. Log success after core saves the pending snapshot;
         registration/model/save errors propagate without rollback.
         :param trial_id: (str) Pending identity to register or idempotently replay.
         :param params: (dict) Optimized parameter names mapped to requested values.
@@ -531,7 +503,6 @@ class PSEPointService(Gp):
                 "notify_in_flight: trial %s re-registered (%d total in-flight).",
                 trial_id, len(self._in_flight),
             )
-            self.trials_in_flight_save_to_file()
 
     def replace_data_and_retrain(self, data_points: list) -> None:
         """
@@ -824,6 +795,10 @@ class PSEBrokerWorker:
                     campaign_id,
                 )
                 self._service = None
+        if existing is not None and self._on_service_changed is not None:
+            # Keep HTTP status aligned even if replacement initialization fails.
+            # Do not publish ready(False), which would trigger a configure loop.
+            self._on_service_changed(None)
         optimizer = payload.get("optimizer", "gpcam")
         storage_path = payload.get("storage_path") or f"pse_runs/{campaign_id}"
         os.makedirs(storage_path, exist_ok=True)

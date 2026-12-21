@@ -198,6 +198,9 @@ class SubmissionIssue:
 
 
 class Gp:
+    # None selects continuous acquisition; a list supplies discrete candidates.
+    gp_discrete_points: list[np.ndarray] | None
+
     @classmethod
     def create_initialized(cls, **kwargs):
         """
@@ -721,6 +724,40 @@ class Gp:
             'complete': not len(eligible) and not self._in_flight,
         }
 
+    def request_point(self, bounds=None):
+        """
+        Select one point, reserve a trial, and persist pending work without dispatch.
+
+        Require an existing GP optimizer. Ask for one suggestion, copy its position,
+        add a guarded GP phantom, register the trial, advance the grid cursor once,
+        and save pending trials, in that order.
+        Initial GP suggestions rely on the core phantom guard and do not predict.
+        Empty selections return None before reservation or saving.
+        Errors propagate without rollback: a registration failure can
+        leave a phantom, and a save failure retains the registered trial/cursor.
+        Callers own synchronization and lifecycle/budget gates. No measurement
+        worker is started; gp_iteration and lifecycle status are unchanged.
+        :param bounds: (array-like or None, default None) Continuous GP bounds forwarded to ask_points().
+                       None uses its axis defaults; discrete GP candidates take precedence.
+
+        :return: (tuple[str, ndarray] or None) Registered trial ID and selected position, or None
+                 when no suggestion is available (blocked and complete are not distinguished).
+        """
+        if self.optimizer == 'gpcam' and self.my_ae is None:
+            raise RuntimeError(
+                '{}.initialize() must be called before request_point().'.format(type(self).__name__))
+        suggestions = self.ask_points(n=1, bounds=bounds)
+        if not len(suggestions['x']):
+            return None
+        next_point = np.array(suggestions['x'][0])
+        if self.optimizer == 'gpcam':
+            self.gpcam_phantom_tell(next_point)
+        trial_id = self.register_trial(next_point)
+        if self.optimizer == 'grid':
+            self._grid_cursor += 1
+        self.trials_in_flight_save_to_file()
+        return trial_id, next_point
+
     def complete_trial(self, trial_id):
         """
         Retire one pending trial; return its record, or None for an unknown ID.
@@ -739,10 +776,11 @@ class Gp:
 
         Cancelled trials do not consume the GP trial budget: scheduled work becomes
         real observations plus remaining pending registrations. Restore remaining
-        phantoms only when the shared initial-data guard permits. Do not train,
-        predict outputs, persist, or stop measurement workers/hardware. Late results
-        for the retired identity are ignored. Callers own synchronization and saves.
-        Model errors propagate after retirement; cancellation is not rolled back.
+        phantoms only when the shared initial-data guard permits, then save pending
+        trials. Do not train, predict outputs, or stop measurement workers/hardware.
+        Late results for the retired identity are ignored. Callers own synchronization.
+        Model errors propagate before saving; cancellation is not rolled back.
+        Save errors propagate after retirement/model refresh. Unknown IDs do not save.
         :param trial_id: (str) Identity of the pending trial to cancel.
 
         :return: (PendingTrial or None) Retired record, or None for an unknown/finished identity.
@@ -758,6 +796,7 @@ class Gp:
                         [pending.position for pending in self._in_flight.values()])
             finally:
                 self.gp_iteration = len(self.gpCAMstream) + len(self._in_flight)
+        self.trials_in_flight_save_to_file()
         return trial
 
     def notify_in_flight(self, trial_id, params):
@@ -765,10 +804,12 @@ class Gp:
         Register or idempotently replay an externally pending trial by parameter name.
 
         Refresh existing GP model data and restore eligible pending phantoms in a
-        batch, without training, prediction outputs, persistence, or starting workers.
+        batch, then save pending trials, without training, prediction outputs, or workers.
         GP scheduled work becomes completed observations plus pending registrations.
-        Grid results and cursor are unchanged. Callers own synchronization and saves.
-        Registration/model errors propagate; a model error does not undo registration.
+        Grid results and cursor are unchanged. Callers own synchronization.
+        Registration/model errors propagate before saving; a model error does not
+        undo registration. Save errors propagate after model refresh. Idempotent
+        replays also save the current snapshot.
         :param trial_id: (str) Nonempty identity to register or replay; finished IDs are rejected.
         :param params: (dict) Required optimized parameter names mapped to finite values.
                        Matching replay retains the existing requested position and storage label.
@@ -785,6 +826,7 @@ class Gp:
                         [pending.position for pending in self._in_flight.values()])
             finally:
                 self.gp_iteration = len(self.gpCAMstream) + len(self._in_flight)
+        self.trials_in_flight_save_to_file()
 
     def submit_result(self, trial_id, value, variance=None, *, result=None, has_pending_results=None):
         """
@@ -1647,7 +1689,7 @@ class Gp:
 
         :return: no return value
         """
-        # Defer phantoms until the initial-data threshold is met. Initial
+        # Frank Heinrich: defer phantoms until the initial-data threshold is met. Initial
         # suggestions are random and exclude pending positions directly, so early
         # posterior predictions add work and failure paths without aiding selection.
         # Still require real data when the configured threshold is zero.
@@ -1871,6 +1913,24 @@ class Gp:
             info=True,
         )
 
+    def gpcam_posterior_variance(self, points, add_noise=None):
+        """
+        Evaluate marginal posterior variances at one point or a batch of points.
+
+        Delegate to the current optimizer without training, changing readiness,
+        recording outputs, or persisting data. The caller owns synchronization,
+        model/data readiness, and error handling. Optimizer exceptions propagate.
+        :param points: (array-like) One position of length D or a batch of shape N x D.
+        :param add_noise: (bool or None, default None) Forward an explicit noise setting;
+                          None omits the argument and preserves the optimizer default.
+
+        :return: (array-like) Optimizer's marginal variances under "v(x)", preserving its shape/type.
+        """
+        kwargs = {'variance_only': True}
+        if add_noise is not None:
+            kwargs['add_noise'] = add_noise
+        return self.my_ae.posterior_covariance(np.atleast_2d(points), **kwargs)['v(x)']
+
     def gpcam_prediction(self, max_samplesize=500):
         """
         Predict the posterior mean and variance on the configured evaluation points.
@@ -1928,8 +1988,7 @@ class Gp:
         # self.prediction_gpcam = mean.reshape(self.steplist)
 
         # Variance is expensive to calculate above 2 dimensions and for many points. Use sparse samples
-        sparse_variance = self.my_ae.posterior_covariance(sparse_positions, variance_only=True,
-                                                          add_noise=False)["v(x)"]
+        sparse_variance = self.gpcam_posterior_variance(sparse_positions, add_noise=False)
         if sample_size == n:
             # Every candidate was evaluated, so only undo the sampling order.
             # Interpolation is unnecessary and fails for valid discrete spaces

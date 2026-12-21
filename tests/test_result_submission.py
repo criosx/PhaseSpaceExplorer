@@ -61,6 +61,24 @@ class TestResultSubmission(unittest.TestCase):
             self.assertIsNone(issue.error)
         save.assert_not_called()  # Unknown IDs are ignored before conversion or writes.
 
+    def test_passive_submission_accepts_omitted_variance_for_both_optimizers(self):
+        for optimizer in ('gpcam', 'grid'):
+            with self.subTest(optimizer=optimizer):
+                gp = self.make_gp(broker.PSEPointService, optimizer=optimizer)
+                gp.register_trial([0.], trial_id='one')
+                self.assertIsNone(gp.submit_result('one', 2.))
+                expected = gp.signal_estimate * 1e-6
+                if optimizer == 'gpcam':
+                    self.assertEqual(gp.gpCAMstream.iloc[0]['variance'], expected)
+                    saved = pd.read_pickle(Path(gp.spath) / 'results/gpCAMstream.pkl')
+                    self.assertEqual(saved.iloc[0]['variance'], expected)
+                else:
+                    self.assertEqual(gp.variances[0], expected)
+                    saved = pd.read_pickle(Path(gp.spath) / 'results/pse_grid_variances.pkl')
+                    self.assertEqual(saved[0], expected)
+                self.assertFalse(gp._in_flight)
+                self.assertTrue(pd.read_pickle(Path(gp.spath) / 'results/current_iterations.pkl').empty)
+
     def test_core_processor_preserves_measured_coordinates_and_worker_metadata(self):
         gp = self.make_gp(quota=3)
         gp.register_trial([.5], trial_id='one', itlabel='requested-label')

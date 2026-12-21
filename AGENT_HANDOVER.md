@@ -1,15 +1,21 @@
 # PhaseSpaceExplorer agent handover
 
-Updated: 2026-12-20. All repository paths below are relative to the project root.
-Current baseline: commit `148910f` (`splitting pse gpcam optimization loop into
-separate functions that can be reused`). Earlier cleanup and phantom-threshold
-changes below are committed. Shared acquisition readiness and batch-only pending
-restoration, core cancellation/replay/progress, and shared result submission are in
-the working tree. Preserve staged and unstaged work. The `archive/` files remain untracked; preserve them and
-recheck git status before making changes.
+Updated: 2026-12-21. All repository paths below are relative to the project root.
+Current baseline: commit `e89bf5b` (`splitting pse gpcam optimization loop into
+separate functions that can be reused`). The earlier core/ROADMAP integration
+and streamlined result submission described below are committed. The latest
+request-point cleanup, core selection/reservation API, and cancellation/replay
+persistence are in
+the working tree. Preserve staged and
+unstaged work. The `archive/` files remain untracked; preserve them and recheck
+git status before making changes.
 
-## Current state and continuation (2026-12-20)
+## Current state and continuation (2026-12-21)
 
+- The user considers the current ROADMAP-to-core integration complete. Final
+  cleanup/review is finished; do not start broader core or hardware lifecycle
+  work without a new request. The latest entry records cleanup, a broker/HTTP
+  replacement-status fix, final validation, and staging notes before GitHub push.
 - Core `Gp` now owns the shared numerical operations, pending-trial registry,
   persistence, and point-selection policy. Passive ROADMAP delegates to these
   core APIs while retaining external experiment ownership and its own locking,
@@ -41,8 +47,11 @@ recheck git status before making changes.
   processors delegate with complete records. ROADMAP retains a locking/logging
   adapter, using shared delayed retirement/error outcomes and core unknown-ID
   warnings; training
-  cadence remains a policy hook and broker-facing logging remains in ROADMAP. Pending-only persistence and explicit
-  finalization have not yet been migrated into core operations.
+  cadence remains a policy hook and broker-facing logging remains in ROADMAP.
+  Core request_point(), cancel_trial(), and notify_in_flight() own their pending
+  persistence. Cancellation/replay save only after successful refresh, preserving
+  failure boundaries. Explicit dataset replacement and finalization persistence
+  remain with their existing callers.
 - Core submission now returns `(accepted, issue)` with a structured SubmissionIssue
   code/original exception, rather than invoking inherited error-logging handlers.
   GP update issues return after observation/pending saves; core processors raise
@@ -57,6 +66,16 @@ recheck git status before making changes.
   Measurement stdout belongs to gridsearch_process_measurement(), before
   submission/lookup; both submission APIs are quiet and have no verbose flag.
   GP worker processing remains quiet. Logger/backend messages are unchanged.
+- Core `Gp.request_point(bounds=None)` now selects and
+  reserves one point, adds guarded GP phantoms, advances the grid cursor, and
+  persists pending trials. It returns (trial_id, position), or None. ROADMAP
+  wraps it with locking, configured bounds, parameter/context construction,
+  and logging. ROADMAP constructs parameters after the saved reservation returns;
+  parameter-construction failures retain pending work/cursor progress. No
+  preparation callback remains. Context/uncertainty still follows saves.
+  Active worker loops retain their own dispatch ordering and do not use it.
+  Shared gpcam_posterior_variance() now owns marginal-variance queries for
+  ROADMAP context and core prediction; callers retain readiness/error/noise policy.
 - Passive `request_point()` returns `None` for an empty selection. The broker
   logs this normally and emits no suggestion, retry, or shutdown. Completion
   and temporary pending-work blocking remain indistinguishable at this API;
@@ -93,6 +112,21 @@ Preserve these decisions:
   `no return value` where appropriate). Document defaults and behavior accurately
   when adding or updating functions. Keep `AGENT_HANDOVER.md` current alongside
   the work. This is an ongoing user preference, confirmed on 2026-12-18.
+- The restored `pse/roadmap/GUI/` was reviewed on 2026-12-21. Monitor basics
+  work. Backend launch, the missing-folder setup crash, and existing-service
+  controls blocked by local setup, passive Resume-then-Run, variance_target
+  editing, File System locking, and the monitor archive fallback path are fixed
+  (see the GUI review and subsequent fixes below). Preserve the staged restoration
+  and subsequent focused fixes. The final review's launch/control mismatch has
+  now been addressed: all ROADMAP pages connect to one separately running
+  BrokerGpServer using the shared GP server port setting (default 5025). The GUI
+  no longer launches StandaloneGpServer. See the latest external-server entry.
+- The shared idle acquisition editor now handles unsupported saved names without
+  crashing: warn with the saved value, default to variance, and allow a supported
+  choice through the normal save/startup flow. ROADMAP's registered variance_target
+  option remains supported. Core File System now refreshes server status before
+  checking its edit lock. Core idle setup now explicitly guards a missing/None
+  pse_dir before directory widgets and saves. See the latest core GUI entries.
 - The legacy `pse/roadmap/roadmap.py` and its acquisition tests are now retained
   in top-level `archive/`. Ignore this legacy implementation in future core
   refactors unless the user explicitly requests work on it. Active passive
@@ -2518,6 +2552,683 @@ No tests rerun for this discussion. Last runtime validation remains 366 passing 
 - Full active unittest suite rerun: all 394 tests pass. `git diff --check` is
   clean. No live broker or hardware tested. Partial GP recording recovery remains
   the explicitly deferred limitation; submission is not transactional.
+
+## Latest implementation: request-point phantom guard delegation (2026-12-20)
+
+- PSEPointService.request_point() now calls gpcam_phantom_tell(next_point) for
+  every nonempty GP suggestion, relying on the core helper's nonempty real-data/
+  initial-quota guard instead of repeating gpcam_is_acquisition_ready() first.
+  The readiness/model guard around uncertainty prediction is unchanged.
+- Initial requests still perform no phantom prediction/tell or uncertainty
+  prediction. Eligible acquisition requests keep selection, phantom, registration,
+  persistence, and uncertainty order. Bounds, locking, errors, cursor behavior,
+  logging, and public results are unchanged; no other methods were modified.
+- Updated restart/replay guard-call expectations and added empty/below-quota
+  initial-request coverage, verifying helper delegation without posterior calls,
+  optimizer tells, or training, with pending registration/persistence intact.
+  Existing acquisition ordering/context and empty-selection tests still pass.
+- Validation: all 395 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Refreshed the baseline above to the user's new
+  commit e89bf5b; preserve untracked archive files. Partial GP recording recovery
+  and broader request-point/core reservation consolidation remain deferred.
+
+## Latest implementation: core point selection and reservation (2026-12-21)
+
+- Added Gp.request_point(bounds=None, *, prepare_point=None), returning
+  (trial_id, position) or None. It requires an existing GP optimizer, asks once,
+  copies the first position, calls the guarded GP phantom helper, performs
+  optional caller preparation, registers the trial, advances the grid cursor
+  once, and saves pending work. No worker dispatch, lifecycle/budget gating,
+  gp_iteration change, or status change was added. Core has no ROADMAP imports.
+- ROADMAP delegates to core under its existing lock, retains configured
+  continuous bounds, and builds parameters through prepare_point(position).
+  This callback preserves the original conversion timing: after phantom tell,
+  before registration/cursor/save. Its return is ignored. Context (including
+  guarded best-effort uncertainty) and logging remain in ROADMAP after saves;
+  public return stays (trial_id, parameters, pse_context). Initialization error
+  wording remains class-specific; configured bounds and discrete precedence remain.
+- Empty selections still skip preparation/reservation/persistence and return None.
+  Exceptions still propagate without rollback: parameter/registration failure
+  can leave a phantom but no committed trial/cursor/save, while save failure
+  retains registration/cursor. Uncertainty remains after phantom insertion.
+  Core optimization loops retain their queue checks, worker-start, training,
+  cursor, and persistence order; they do not adopt this request API automatically.
+- Added tests/test_request_point.py covering direct grid reservation/persistence,
+  detached returned position, initial GP guard behavior, lazy acquisition
+  preparation and new phantom, bounds, empty selections, preparation/registration
+  failure, retained reservation on save failure, and initialization rejection.
+  ROADMAP tests verify core delegation under lock, conversion failure before
+  commit, and exact ask/phantom/parameter/register/save/uncertainty order. Existing
+  locking/concurrent requests, cadence, empty-selection, restart, and broker
+  payload regressions pass. Updated method docs and both READMEs.
+- Validation: all 404 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Preserve earlier uncommitted phantom-guard work,
+  user changes, and untracked archive. Partial GP recording recovery and broker
+  structured blocked/complete outcomes remain deferred.
+
+## Latest cleanup: parameter mapping after reservation (2026-12-21)
+
+- Removed prepare_point from Gp.request_point(), its callback invocation, and
+  ROADMAP's nested preparation function. ROADMAP now builds its parameter
+  dictionary directly after core returns the registered/persisted reservation.
+  This changed failure order was explicitly accepted by the user.
+- Request order is selection, guarded phantom, registration, grid cursor advance,
+  pending save, then ROADMAP parameters, context/uncertainty, and logging. If
+  parameter construction fails, pending registration and its snapshot remain;
+  grid cursor progress remains committed and no successful response is returned.
+  Core reservation errors/save failures, locking, bounds, initial-data guard,
+  training, uncertainty guard, empty-selection behavior, and payloads are unchanged.
+- Updated core tests to remove preparation-callback cases while retaining empty-
+  selection/registration-failure coverage. ROADMAP tests assert the bounds-only
+  core call, revised exact operation order, and both GP/grid conversion failures
+  after saving, with preserved pending snapshots/cursor and no uncertainty/success
+  log. Updated method docs, both READMEs, and current-state notes.
+- Validation: all 404 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Earlier callback/order descriptions are historical.
+  Preserve the previously staged request tests, unrelated work, and archive.
+
+## Latest implementation: shared posterior-variance query (2026-12-21)
+
+- Added Gp.gpcam_posterior_variance(points, add_noise=None) for the actual shared
+  calculation: marginal variances, not a full covariance matrix. Normalize one
+  position or a batch with np.atleast_2d, call optimizer.posterior_covariance()
+  with variance_only=True, and return v(x) unchanged in shape/type. None omits
+  add_noise to retain the backend default; explicit bools are forwarded.
+- PSEPointService.request_point() delegates its covariance query to this helper,
+  retaining the acquisition-readiness/model guard, scalar conversion, best-effort
+  error-to-None handling, locking, and position after phantom/registration/save/
+  parameters. Core gpcam_prediction() also uses it with add_noise=False; sparse
+  sampling, variance interpolation/reordering, mean, and mutual information remain.
+- The helper does not prepare/train, change acquisition readiness, record outputs,
+  persist, or swallow exceptions. Callers own data/model readiness, synchronization,
+  and failure handling. Standalone acquisition functions receive a GPOptimizer
+  rather than Gp and remain unchanged. No request or submission policies changed.
+- Added tests/test_posterior_variance.py for single/batch queries, preserved backend
+  output/noise defaults/overrides, propagated exceptions without lifecycle/output
+  changes, and core prediction delegation with correct sampled variance ordering.
+  ROADMAP tests assert helper delegation/noise omission and unchanged operation
+  order, no helper calls during initial sampling, and best-effort helper failure
+  after reservation persistence. Updated both READMEs and method docs.
+- Validation: all 408 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Preserve previously staged tests and other work;
+  partial GP recording recovery remains deferred.
+
+## Latest cleanup: uncertainty guard delegates optimizer initialization (2026-12-21)
+
+- Removed ROADMAP request_point()'s redundant my_ae presence check around
+  uncertainty prediction. Gp.request_point() already rejects an uninitialized
+  GP before selection/reservation. Kept the GP-mode and acquisition-readiness
+  checks, best-effort variance-error handling, and uncertainty calculation order.
+- Strengthened the uninitialized-service regression to verify rejection before
+  ask, phantom insertion, registration, pending saving, or variance querying,
+  with no pending/cursor changes. Existing below-quota/no-prediction, ready-query,
+  saved-reservation/error-fallback, and ordering tests remain passing.
+- Validation: all 408 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Other request/submission behavior is unchanged.
+
+## Latest cleanup: uncertainty uses the shared readiness guard (2026-12-21)
+
+- Removed the redundant optimizer == 'gpcam' condition around ROADMAP request
+  uncertainty. gpcam_is_acquisition_ready() already requires GP mode through
+  gpcam_acquisition_eligible(), in addition to optimizer presence, sufficient
+  real data, and successful preparation. This is now the sole uncertainty guard.
+  The optimizer check for training_set_size remains because that field uses a
+  different policy (real GP count versus zero for grid).
+- Added a grid-request regression with retained optimizer/data/readiness state,
+  verifying that the shared guard still blocks variance prediction while grid
+  registration, cursor advancement, persistence, and context remain correct.
+  Initial-data guards, ready GP prediction, exception fallback, and ordering
+  regressions continue to pass; other behavior is unchanged.
+- Validation: all 409 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Preserve unrelated changes and archive files.
+
+## Latest cleanup: direct optimizer access for request context (2026-12-21)
+
+- Removed ROADMAP request_point()'s local optimizer/getattr fallback. n_training
+  now uses self.optimizer directly: completed real GP observations for gpcam,
+  zero for grid. Construction/core selection already require that attribute.
+- Strengthened the acquisition-context regression with an existing pending trial:
+  training_set_size remains two real observations despite two pending trials
+  after reservation. Existing grid-with-retained-GP-data and initial-data context
+  tests verify the other training-count cases. Other request behavior is unchanged.
+- Validation: all 409 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Preserve unrelated work and archive files.
+
+## Latest cleanup: inline context training count (2026-12-21)
+
+- Removed local n_training from ROADMAP request_point(); pse_context now computes
+  training_set_size directly as the real GP observation count or zero for grid.
+- Updated the uncertainty-failure regression to check the complete context,
+  including the real observation count and None uncertainty. Existing initial,
+  acquisition-with-pending, and grid context cases remain passing.
+- Validation: all 409 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Other behavior and deferred work are unchanged.
+
+## Latest fix: compatible submission variance default (2026-12-21)
+
+- Fixed the override signature mismatch: PSEPointService.submit_result() now
+  defaults variance to None, matching Gp.submit_result(). The override no longer
+  requires an argument that base-class callers may omit. Keyword-only arguments,
+  annotations, locking/logging, and the adapter's existing None return remain.
+- Added a regression for two-argument passive submissions in both GP/grid modes,
+  verifying the fallback variance in memory and saved observations, retirement,
+  and the empty persisted pending snapshot. Updated method docs and ROADMAP README.
+- Validation: all 410 active tests pass; `git diff --check` is clean. The IDE's
+  inspection was not run directly. No live broker or hardware tested.
+
+## Latest fix: compatible request signature with ROADMAP bounds (2026-12-21)
+
+- PSEPointService.request_point() now accepts bounds=None like Gp.request_point(),
+  positionally or by keyword. It deliberately ignores supplied bounds and keeps
+  ROADMAP's configured continuous optimization bounds, discrete-candidate
+  precedence, and None bounds forwarding for grid/discrete modes. The docstring
+  explains this compatibility argument; locking, return/context, and errors remain.
+- Added omitted/positional/keyword call coverage across continuous GP, discrete
+  GP, and grid modes, verifying actual core forwarding, optimizer input sets,
+  reservations, and unchanged public parameter dictionaries. Updated both READMEs.
+- Validation: all 411 active tests pass; `git diff --check` is clean. IDE
+  inspection was not run directly; no live broker or hardware tested.
+
+## Latest typing fix: nullable discrete-candidate attribute (2026-12-21)
+
+- Declared Gp.gp_discrete_points as list[np.ndarray] | None at class scope.
+  This documents the inherited attribute's real contract and prevents inference
+  solely from ROADMAP's list assignments from making its None comparison appear
+  impossible. None still means continuous acquisition; a list means discrete
+  candidates. No runtime assignments, branches, or bounds policy changed.
+- Validation: all 411 active tests pass, including continuous/discrete/grid
+  request bounds coverage; `git diff --check` is clean. No new tests were needed
+  for the annotation-only change. IDE inspection was not available to run directly.
+
+## Latest cleanup: direct acquisition-name context access (2026-12-21)
+
+- ROADMAP request_point() now uses self._acq_func_name directly in pse_context,
+  removing the getattr(..., 'unknown') fallback. Construction sets this attribute
+  before resolving the acquisition callable; initialization also retains names
+  supplied as strings. No acquisition selection or other request behavior changed.
+- Added GP/grid request-context coverage for configured acquisition names,
+  including an unregistered name that uses the existing callable fallback while
+  preserving its original name in context. Updated the selection-test fixture
+  to accept acquisition configuration.
+- Validation: all 412 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Preserve staged tests, other work, and archive files.
+
+## Latest implementation: core cancellation/replay persistence (2026-12-21)
+
+- Moved pending-trial saving into Gp.cancel_trial() after successful retirement/
+  model refresh/accounting, and Gp.notify_in_flight() after successful registration/
+  refresh/accounting. Grid and pre-initialization calls save too. Cancellation
+  writes empty snapshots when removing the last trial; unknown/finished IDs do
+  not save. Idempotent matching replays refresh/save as ROADMAP previously did.
+- Removed duplicate saves from both ROADMAP wrappers. They retain locking,
+  unknown-cancellation debug logging, normal success messages, and public None
+  returns. Replay success now logs after core's save (previously before saving),
+  so save failures produce no success log. Cancellation logging timing is unchanged.
+- Preserved failure boundaries: registration/validation/GP refresh/phantom errors
+  propagate before saving. Cancellation retirement/replay registration remain in
+  memory; GP counts are updated in the existing finally blocks. Save failures
+  propagate after successful model work without rollback, with the atomic writer
+  retaining the old snapshot on failure. Low-level register_trial()/complete_trial()
+  remain free of persistence. Worker cancellation, training, predictions, status,
+  cursor policy, explicit dataset replacement, and broker finalization are unchanged.
+- Updated former core-no-save assertions, replay lock/save/log order, persisted
+  matching-replay/label and grid/pre-initialization coverage. Added both-caller
+  GP/grid cancellation snapshot/empty-schema checks and cancellation/replay
+  regressions for refresh, phantom, and atomic replacement errors: old bytes
+  unchanged, no early save/success log, registry/count retained, locks released;
+  replay retries persist the same identity. Updated method docs and both READMEs.
+- Validation: all 415 active tests pass; `git diff --check` is clean. No live
+  broker or hardware tested. Earlier caller-owned cancellation/replay save
+  descriptions are historical; preserve staged tests, other work, and archive.
+
+## Review: restored ROADMAP Streamlit GUI (2026-12-21)
+
+- User restored/staged pse/roadmap/GUI/main.py and its three pages. Tested rather
+  than changing GUI behavior. Preserve those files and all earlier staged/unstaged
+  work. No GUI/core implementation or test-suite source changed for this review.
+- Ran 14 Streamlit 1.55.0 AppTest scenarios with real page/shared-component code,
+  real BrokerGpServer Flask handlers, and synthetic core-produced GP/grid files.
+  Broker startup/transport and persistent-user config saves were intercepted;
+  only temporary review directories were written. No broker messages/hardware.
+- Reproduced issues requiring follow-up:
+  1. GUI/main.py:51 imports nonexistent pse.standalone_server. Its exact child
+     command exits 1 with ModuleNotFoundError. The old server is now under
+     pse.roadmap.standalone_server; decide intended active/passive entry point.
+  2. Setup page:21 calls directory controls before folder setup; pse_dir=None
+     causes the DataManager File Browser's None.exists AttributeError.
+  3. Setup page:28–31 stops before run controls if no local parameter is selected;
+     existing paused services then have no Stop/Resume controls.
+  4. Setup page:40 reuses core controls. Against the passive BrokerGpServer,
+     clearing Pause sends Resume (200), then unsupported Run (409), displaying
+     a false restart error. Core active-mode Resume-then-Run remains intentional.
+  5. The shared core acquisition editor excludes ROADMAP variance_target;
+     a saved GP configuration with that valid name raises ValueError at
+     pse/streamlit_components.py:646.
+  6. File System page:8 lacks the core GUI idle guard. Running/paused project
+     selectors remain enabled; an actual selection changes pse_dir and saves
+     configuration while the service still owns its original storage.
+  7. Monitor page:53 derives fallback archives from pse/roadmap/pse_runs rather
+     than server-CWD pse_runs. Synthetic relocated-layout testing confirms
+     that archives are missing until a live/last-known storage path is available.
+- Working: idle File System rendering with configured temporary folders; GP/grid
+  monitor status, current real/pending formats, physical grid coordinates/sigma,
+  core-generated plot display, archive selection with known storage parent,
+  and clean offline-server fallback. Existing core persistence/model refactors
+  are compatible with monitor data consumption in these cases.
+- Artifacts: harness /private/tmp/pse_roadmap_gui_review.py; page log
+  /private/tmp/pse-roadmap-gui-review.log; detailed REVIEW.md and results.json at
+  /private/tmp/pse-roadmap-gui-review-eos65wsv.
+  Temporary artifacts may be cleaned later; findings above are the durable record.
+- Validation: all 415 active unit tests pass; git diff --check is clean. Restored
+  GUI failures are not covered by that existing suite. Socket binding is denied
+  in the sandbox: AppTest stubbed landing-page port allocation, but executed its
+  actual subprocess/import. No live network/browser, RabbitMQ, Protocol Studio,
+  hardware, DataLad/GIN/SSH, or download-response integration was tested. Core
+  lifecycle controls must not be changed to hide passive-GUI incompatibility.
+
+## Latest fix: restored GUI launches the relocated backend (2026-12-21)
+
+- Changed pse/roadmap/GUI/main.py's subprocess import from the removed
+  pse.standalone_server to pse.roadmap.standalone_server, as requested.
+  Interpreter selection, port forwarding, stdout/stderr, session state, and
+  first-run-only process creation are unchanged. Other GUI review findings
+  (setup, active/passive controls, acquisitions, storage locking, archives)
+  remain intentionally unmodified.
+- Added tests/test_roadmap_gui.py. The test executes the real landing script
+  with lightweight Streamlit/config/socket/process substitutes, then executes
+  its exact generated command against the real relocated StandaloneGpServer.
+  Only serving HTTP is intercepted: module import, server construction/routes,
+  integer port forwarding, retained process handle, socket cleanup, and no
+  duplicate backend on a page rerun are verified. No optional Streamlit or
+  DataManager dependency is needed by these launch regression tests.
+- Validation: all 417 active tests pass; `git diff --check` is clean. Actual
+  HTTP socket serving/browser/broker/hardware were not exercised. Preserve
+  staged restored GUI files, earlier work, and untracked archive files.
+
+## Latest GUI fixes: startup-only setup and existing-service controls (2026-12-21)
+
+- The ROADMAP setup page now reads job status after the monitor poll and applies
+  folder/directory requirements and parameter selection only while idle. Running,
+  paused, ready, or failed service views call the existing run_control() with
+  kwargs=None, skipping local setup, parameter validation, and config persistence.
+  Stop/Resume no longer depend on local selected parameters, folders, or cfg.
+- Preserved the earlier missing-folder fix: idle/unconfigured views show the
+  monitor and File System guidance, stopping before directory/parameter widgets
+  or end-of-script saves can dereference pse_dir=None. Configured idle startup
+  retains its original setup/parameter-validation/control/save behavior.
+- Other GUI issues remain unchanged: shared core controls still send Run after
+  passive Resume (409), variance_target is absent from the core editor, File
+  System editing remains unlocked while active, and monitor fallback archives
+  use the old relative root. No shared control/server APIs were changed.
+- Added page regressions for existing statuses with absent/empty/unselected local
+  parameters and missing configuration/folders, monitor-updated lifecycle state,
+  and idle validation remaining enforced. Existing missing-folder and configured
+  page ordering tests pass. Full active suite: 422 tests pass; git diff --check clean.
+- Real Streamlit AppTest plus BrokerGpServer Flask-handler smoke checks passed
+  four Stop/Resume cases with absent or unselected local parameters and no cfg/
+  folder setup. Stop returned 200 and cleared the service; Resume returned 200
+  and unpaused it. The known extra Run 409 was explicitly verified unchanged.
+  No startup/configuration writes were issued. Broker startup/transport was
+  disabled; no live network/browser/RabbitMQ/hardware/DataLad/GIN tested.
+  Smoke harness/log: /private/tmp/pse_roadmap_existing_controls_smoke.py and
+  /private/tmp/pse-roadmap-existing-controls-apptest.log. Earlier missing-folder
+  AppTest log: /private/tmp/pse-roadmap-setup-apptest.log.
+
+## Latest GUI fix: passive ROADMAP resume without Run (2026-12-21)
+
+- Added pse/roadmap/streamlit_components.py with a focused run_control() adapter
+  for paused services. It uses the shared stop_pse()/resume_pse() HTTP helpers,
+  but a successful Resume only sets pending PSE resume and reruns for monitor
+  reconciliation; no /run_pse or local optimizer launch follows. Failed Resume
+  retains paused status, resets the pause-toggle key, and permits retry or Stop.
+  Paused Stop preserves prior success/failure state handling.
+- ROADMAP's setup page now calls that adapter. Other lifecycle states/startup
+  settings delegate to existing shared controls; the other outstanding GUI issues
+  remain unchanged. No core GUI files or pse/streamlit_components.py were changed.
+  Core's active Resume-then-Run behavior remains covered by its existing tests.
+- Added five regressions for the real ROADMAP Resume Flask handler receiving
+  only an empty /resume_pse POST with retained model/pending objects, failed
+  Resume and retry, paused Stop success/failure, no-action paused rendering,
+  and delegation of nonpaused states. Updated page dependency fixtures for the
+  new adapter and ROADMAP README. The interrupted unit run completed successfully:
+  all 427 active tests pass; git diff --check is clean.
+- Four real Streamlit AppTest/Flask-handler smoke cases also pass with absent or
+  unselected local parameters and no local cfg/folders: Stop clears the service,
+  Resume unpauses it, no /run_pse or startup/config writes occur, and Resume shows
+  no restart error. Broker transport was disabled; no live network/browser,
+  RabbitMQ, hardware, or DataLad/GIN tested. Artifacts:
+  /private/tmp/pse_roadmap_resume_only_smoke.py and
+  /private/tmp/pse-roadmap-resume-only-apptest.log.
+- Recovered the interrupted task by checking existing changes and its completed
+  427-test log, then completing smoke validation/documentation. Preserve staged
+  restoration files, the new staged adapter, other work, and archive files.
+
+## Latest GUI fix: ROADMAP variance_target editor (2026-12-21)
+
+- Shared run_control() now accepts keyword-only additional_acquisition_functions,
+  defaulting to an empty tuple. Extra names are appended without duplicates; the
+  built-in choices and core GUI defaults are unchanged. ROADMAP's control adapter
+  supplies ('variance_target',), allowing saved configurations to render and users
+  to select this acquisition before startup. No core GUI entrypoints or other GUI
+  behavior changed; File System locking and archive fallback remain deferred.
+- Added regression coverage for the scoped editor choices, loading the selected
+  name and forwarding it in startup arguments, plus ROADMAP adapter forwarding.
+  Updated the ROADMAP README. All 428 active tests pass; git diff --check is clean.
+- Real Streamlit AppTest plus BrokerGpServer Flask-handler smoke checks passed:
+  ROADMAP renders saved variance_target and can change variance to variance_target;
+  both startup requests return 200 and resolve to acq_variance_target. Core renders
+  its default choices without the ROADMAP-only name. The smoke fixture supplies
+  session initialization normally performed by the main app. HTTP transport and
+  broker startup were mocked; no live network, RabbitMQ, or hardware was tested.
+  Artifacts: /private/tmp/pse_roadmap_acquisition_editor_smoke.py,
+  /private/tmp/pse-roadmap-acquisition-editor-apptest.log, and unit-test log
+  /private/tmp/pse-roadmap-variance-target-editor.log.
+
+## Latest GUI fix: ROADMAP File System configuration lock (2026-12-21)
+
+- ROADMAP's File System page now checks pse_jobs_status before accessing cfg or
+  invoking any DataManager fragments. Every non-idle state (including running,
+  paused, ready, failed, and pending transitions) displays a Stop PSE reminder and
+  stops page execution. This matches the existing core page guard without changing
+  core GUI files. Missing status still defaults to idle; idle editing and saves
+  retain their existing order. The guard uses the existing session lifecycle
+  state; no additional status polling or server behavior was introduced.
+- Added regressions executing the real page with mocked Streamlit/DataManager:
+  non-idle states require no local cfg and invoke no editing or persistence;
+  idle/unset status retains all five fragments and saves, the storage directory,
+  and DataManager session updates. Updated ROADMAP README. All 430 tests pass;
+  unit log: /private/tmp/pse-roadmap-file-system-lock-tests.log.
+- Real Streamlit AppTest checks pass for running and paused services without
+  local cfg: only the Stop PSE reminder appears, no editing widgets render, and
+  neither user editing nor configuration saving is called. No network or storage
+  operations were needed. Log: /private/tmp/pse-roadmap-file-system-lock-apptest.log.
+- Other GUI issues remain unchanged; monitor archive fallback is still deferred.
+  Preserve staged restoration files, previous fixes, and unrelated work.
+
+## Latest GUI fix: ROADMAP monitor archive fallback (2026-12-21)
+
+- Corrected only ROADMAP's monitor fallback from the relocated page's
+  pse/roadmap/pse_runs to repository-root pse_runs using
+  Path(__file__).resolve().parents[4]. Updated the stale location comment.
+  Live/last-known storage-parent precedence, archive filtering/selection, results
+  rendering, connection settings, and core GUI behavior remain unchanged.
+- The fallback assumes the broker server uses the repository root as its working
+  directory, as before relocation; it cannot discover arbitrary server working
+  directories while offline. Custom storage remains discoverable through the
+  existing live/cached storage_path. Documented this in ROADMAP README.
+- Added three tests executing the complete real monitor page with mocked UI/HTTP
+  in temporary layouts: offline/idle fallback finds sorted repository archives
+  instead of a decoy under pse/roadmap; live and cached custom storage parents
+  take precedence and exclude the active directory; absent fallback retains the
+  empty archive view. No network calls or repository archive writes are needed.
+  All 433 tests pass; git diff --check is clean. Unit log:
+  /private/tmp/pse-roadmap-monitor-archive-tests.log.
+- Preserve staged restoration files, previous fixes, and unrelated working-tree
+  changes. Earlier entries listing this issue as deferred are historical.
+
+## Final overall ROADMAP GUI review (2026-12-21)
+
+- Review-only task: changed this handover, with no implementation/test-source
+  edits. Preserved all staged restoration files and unrelated working-tree work;
+  core GUI and shared components remain untouched by this review.
+- All 433 active tests pass (2.382 seconds); git diff --check is clean. Re-ran
+  real Streamlit 1.55.0 AppTest checks with real Flask handlers and core-produced
+  temporary result files: 10 overall cases plus four passive Stop/Resume cases
+  and three acquisition-editor cases pass. Covered landing launch/rerun retention,
+  unconfigured setup, idle/running/paused File System behavior, GP/grid pending
+  and completed tables, grid physical coordinates/sigma and plots, fallback
+  archive selection while idle/offline, cached-storage archives, existing-service
+  Stop/Resume with absent/unselected local parameters, saved/new variance_target
+  selection and passive startup resolution, and unchanged core editor defaults.
+- The focused fixes work against the backend/API they were tested with. However,
+  a remaining integration mismatch means the default multipage GUI launch is
+  not yet fully consistent. main.py:51 explicitly launches
+  pse.roadmap.standalone_server.StandaloneGpServer, an active core Gp server;
+  the new ROADMAP paused controls and custom acquisition resolver assume the
+  passive BrokerGpServer. This is distinct from the repaired import path.
+- Confirmed with the actual launched server class and its real Flask routes:
+  POST /start_pse constructs core Gp via inherited GpServer.pse_go(), bypassing
+  StandaloneGpServer._start_service() entirely. Execution-worker launch alone
+  was intercepted to avoid running measurements. Consequences:
+  1. variance_target remains a raw string in core Gp, rather than resolving to
+     ROADMAP's callable. Startup returns 200, but direct evaluation with installed
+     gpCAM rejects that string with "No valid acquisition function string".
+     The successful editor/startup smoke checks used BrokerGpServer and do not
+     prove this default-launch path works through acquisition.
+  2. ROADMAP's Resume-only adapter against the launched active server returns
+     200 but leaves the optimizer ready with no worker. A real AppTest Resume
+     interaction confirms the next render offers manual Retry optimization.
+     Passive Resume is correct against BrokerGpServer; active execution needs
+     an explicit loop launch. Do not change core GUI Resume semantics to hide
+     this ROADMAP integration difference.
+  3. StandaloneGpServer has no /get_info (404), so the dedicated service monitor
+     cannot obtain status/storage from it even if manually pointed at its port.
+     That monitor intentionally defaults to external-service port 5025; main.py
+     allocates a separate dynamic port. Offline/cached archive browsing still
+     works. The service-mode monitor is otherwise functional with BrokerGpServer.
+- Leave this integration mismatch unchanged pending a follow-up deciding whether
+  ROADMAP's multipage GUI should launch/control an active local optimizer or
+  connect to a passive broker service. The user previously explicitly selected
+  StandaloneGpServer for the import fix; do not silently replace it or introduce
+  RabbitMQ requirements. Reconcile the backend, controls, acquisition resolution,
+  and monitor endpoint/port together once the intended mode is established.
+- Boundaries: all HTTP was routed through Flask test clients; broker startup and
+  config persistence were intercepted, with writes confined to temporary review
+  projects. No live sockets/browser, RabbitMQ, Protocol Studio, hardware,
+  DataLad/GIN/SSH, or browser download integration was tested. The File System
+  guard uses cached session lifecycle state, not a new independent server poll.
+  The archive fallback retains the repository-root/server-CWD assumption.
+- Durable evidence: unit log /private/tmp/pse-roadmap-final-gui-tests.log;
+  overall harness /private/tmp/pse_roadmap_final_gui_review.py and log
+  /private/tmp/pse-roadmap-final-gui-review.log; detailed results at
+  /private/tmp/pse-roadmap-gui-review-y4_mmpdm/results.json; passive lifecycle log
+  /private/tmp/pse-roadmap-final-resume.log; acquisition log
+  /private/tmp/pse-roadmap-final-acquisition.log. Integration reproduction:
+  /private/tmp/pse_roadmap_launched_backend_review.py and
+  /private/tmp/pse-roadmap-launched-backend-review.log. Temporary artifacts may
+  be cleaned later; the findings above are the durable record.
+
+## Latest GUI integration: external BrokerGpServer connection (2026-12-21)
+
+- User selected the passive broker execution model. ROADMAP main.py no longer
+  allocates sockets, chooses a random port, or spawns/manages a backend process.
+  It retains local configuration initialization and describes the external server.
+  Start the server separately with python -m pse.roadmap.gp_server 5025, then run
+  streamlit run pse/roadmap/GUI/main.py. RabbitMQ is required by the server, not
+  started by the GUI. Closing the GUI does not terminate the server; Stop PSE
+  clears its optimizer service. StandaloneGpServer remains unchanged and unused
+  by ROADMAP's GUI; the earlier finding about its bypassed hook is historical
+  follow-up outside this task, not a dependency of the selected GUI mode.
+- Added ROADMAP-only server_connection() in pse/roadmap/streamlit_components.py,
+  called before page controls on main, File System, setup, and dedicated monitor.
+  All use the same gp_server_port on 127.0.0.1, default 5025. Sidebar input is
+  initialized from non-widget session state so navigation preserves custom ports.
+  The port is session-scoped, not persisted or read from environment variables.
+  Direct monitor use still works without main or configured project folders.
+- The helper refreshes /get_status through existing shared logic before controls,
+  so File System also detects services started externally. Switching ports clears
+  _monitor_storage_path, _monitor_last_status, and _browse_override, resets control
+  keys, and locks configuration until the new endpoint confirms lifecycle status.
+  Same-port offline views retain prior cached state. Local project configuration
+  is retained on port changes. No server or shared core API changes were needed.
+- A passive service can report ready after initialization. ROADMAP's adapter now
+  handles ready with Stop/Pause and no active-loop Retry optimization button.
+  Resume remains an empty /resume_pse POST with no /run_pse. Other shared behavior
+  remains as before; the core GUI's active lifecycle flow is unchanged. This
+  resolves the review's default-launch variance_target, Resume, and /get_info
+  incompatibilities by using the correct existing broker server.
+- Updated ROADMAP README with both launch commands, shared/session port behavior,
+  independent process lifecycle, status refresh, and monitor filesystem needs.
+  Replaced obsolete subprocess-launch tests with no-spawn/no-socket connection
+  regressions; added shared/default/custom port, switching/cache invalidation,
+  unavailable-server locking, same-port cache retention, fresh File System lock,
+  monitor HTTP port, and passive ready controls coverage. All 439 tests pass
+  (2.448 seconds); git diff --check clean. Existing core tests still pass.
+- Real Streamlit AppTest multipage navigation with real BrokerGpServer Flask
+  handlers passed eight checks: default connection; switching to 5127 clears
+  caches; File System/setup/monitor retain 5127 after navigation; variance_target
+  startup resolves the callable; ready Pause works; File System locks on external
+  paused status; monitor /get_info discovers storage; Resume and Stop work without
+  /run_pse. Socket/Popen spies remain uncalled. Test transport and broker startup
+  were intercepted; no live RabbitMQ, network, Protocol Studio, hardware, or
+  DataLad/GIN tested. AppTest required one full script reload after startup to
+  discard its stale fragment widget nodes before the next simulated interaction.
+- Artifacts: /private/tmp/pse-roadmap-external-server-tests.log,
+  /private/tmp/pse_roadmap_external_server_smoke.py, and
+  /private/tmp/pse-roadmap-external-server-apptest.log. Preserve previous staged
+  restoration files, unrelated work, and archive files. No core GUI/shared-core
+  source was modified for this task; earlier shared-widget changes are preserved.
+
+## Latest core GUI fix: unsupported saved acquisition names (2026-12-21)
+
+- The shared run_control() acquisition editor checks the saved name against the
+  current GUI's options before looking up its index. Unsupported names (including
+  ROADMAP's variance_target when loaded by core) display a warning naming the
+  saved value and explaining the variance default. The dropdown remains usable;
+  its supported selection follows the existing configuration save/startup path.
+  This intentionally replaces the unsupported saved name with the selected
+  supported value on idle rendering, with a visible warning on that render.
+  Subsequent supported renders no longer warn.
+- Built-in options, ROADMAP's extra variance_target choice, supported saved
+  selections, and non-idle lifecycle behavior are unchanged. Non-idle controls
+  neither validate nor overwrite saved acquisition settings. No changes to the
+  core File System lock/status freshness, directory guard, configuration storage
+  separation, HTTP behavior, or other previously discussed GUI issues.
+- Added tests for unsupported variance_target, unknown names, and None with
+  default variance or another supported choice; warning content, normal saves,
+  and startup forwarding; non-idle preservation; and no warning for supported
+  core/ROADMAP choices. All 441 tests pass (2.407 seconds); git diff --check clean.
+- Real core-page Streamlit AppTest checks pass for variance_target and an unknown
+  saved name: no exception, explicit warning, variance default, ucb selection,
+  cleared warning after correction, and no startup requests. HTTP status and
+  persistent config writes were intercepted; temporary project writes only.
+  No live backend, network, hardware, or broker tested. Artifacts:
+  /private/tmp/pse-core-unsupported-acquisition-tests.log,
+  /private/tmp/pse_core_unsupported_acquisition_smoke.py, and
+  /private/tmp/pse-core-unsupported-acquisition-apptest.log.
+- Preserve earlier shared-widget/ROADMAP changes, staged restoration, unrelated
+  work, and archive files. No separate GUI entrypoint changes were necessary.
+
+## Latest core GUI fix: refresh File System status before locking (2026-12-21)
+
+- Core GUI/pages/1_File_System.py now calls the existing adjust_PSE_status()
+  before its non-idle lock when gp_server_port is configured. The current render
+  uses the refreshed state directly, without a rerun: stale idle locks if the
+  server reports running/paused/ready or a transition/failure, while stale locked
+  state unlocks only on a confirmed idle report. All editing fragments and saves
+  remain after the guard in their existing order.
+- On a first File System visit without pse_jobs_status, initialize through the
+  existing start_of_script_business() helper before polling. This also preserves
+  configuration_reloaded initialization needed by subsequent setup widgets.
+  No configured port skips the poll. Existing request-failure policy remains:
+  show the shared unavailable-status message and retain the cached lock state
+  (including cached idle), rather than inventing a new failure policy.
+- Added tests executing the real page and real shared status/initialization
+  helpers, with UI/HTTP mocked: fresh non-idle states block stale idle before
+  config access, fresh idle retains all five fragment/save operations, first-visit
+  initialization works, unavailable server preserves cached behavior, and absent
+  port retains the existing workflow. All 446 tests pass (2.473 seconds);
+  git diff --check is clean.
+- Real core File System Streamlit AppTest cases also pass: cached idle to fresh
+  running, cached idle to fresh paused, and cached paused to fresh idle. The
+  locked cases invoke no user-editing fragments or saves; confirmed idle renders
+  the actual DataManager controls. HTTP and persistent-config writes intercepted;
+  temporary project files only, no live backend/network/hardware/broker tested.
+  Artifacts: /private/tmp/pse-core-file-system-status-tests.log,
+  /private/tmp/pse_core_file_system_status_smoke.py, and
+  /private/tmp/pse-core-file-system-status-apptest.log.
+- Other issues remain unchanged, including the core setup page's explicit
+  pse_dir=None guard and HTTP timeout policy. No ROADMAP/shared helper changes
+  were needed for this task. Preserve all earlier staged/unstaged work and archive.
+
+## Latest core GUI fix: explicit missing setup directory guard (2026-12-21)
+
+- Core GUI/pages/2_Phase_Space_Explorer.py now explicitly checks
+  st.session_state.get('pse_dir') is None inside the existing idle/configured-
+  folders/configured-cfg setup branch. Missing and None values show a File System
+  setup reminder and stop before pse_directory(), parameter_input(), editable
+  run controls, or end_of_script_business() can dereference/save the directory.
+  The monitor still renders first and its refreshed status determines the branch.
+- Kept the guard scoped to the branch that accesses setup directories: existing
+  running/paused/ready/failed/pending controls remain available without local
+  folders or cfg, and the previous incomplete-folder/cfg run-control behavior
+  remains unchanged. A valid configured directory retains setup/control/save
+  order. No ROADMAP, shared helpers, lifecycle, or other GUI issues changed.
+- Added whole-page tests for missing/None directory protection, valid-directory
+  ordering, non-idle control availability, preexisting incomplete setup behavior,
+  and monitor-updated status. Updated the existing parameter-selection regression
+  to supply a valid directory for its configured idle fixture, retaining its
+  assertion that unselected parameters do not hide controls. All 451 tests pass
+  (2.504 seconds); git diff --check clean.
+- Real core-page Streamlit AppTest cases pass for missing directory, None
+  directory, and paused service with None directory: no exception, no directory
+  editing or config saves, a reminder for idle setup, and retained paused toggles.
+  HTTP and persistence were intercepted; no live backend/network/hardware/broker
+  tested. Artifacts: /private/tmp/pse-core-setup-directory-tests.log,
+  /private/tmp/pse_core_setup_directory_smoke.py, and
+  /private/tmp/pse-core-setup-directory-apptest.log.
+- Earlier entries describing this guard as deferred are historical. Preserve
+  staged restoration, previous fixes, unrelated working-tree changes, and archive.
+
+## Final integration review and cleanup before GitHub push (2026-12-21)
+
+- User closed this phase of ROADMAP integration into core Gp. Broader core plans
+  and known hardware-initialization/lifecycle issues remain explicitly deferred.
+  Reviewed passive service initialization/selection/submission, broker dispatch,
+  HTTP lifecycle/status, shared GUI integration, unit tests, and documentation.
+  No hardware lifecycle, training cadence, queue deferral, save ordering, worker
+  cancellation, or external broker protocol redesign was introduced.
+- Removed PSEPointService._filter_discrete_points(), a private identity method,
+  and its no-op initialization branch. Explicit candidates are retained as before;
+  only unrestricted candidates enter the existing downsampling branch. Added
+  an initialization/request regression with explicit candidates instead of
+  testing a method that only returns its own field.
+- Removed four obsolete/redundant tests from test_broker_worker.py: the identity
+  filter test, the weak GP-cursor smoke test (covered by real initial/trained
+  counter tests), the any-tell-called smoke test (covered by acquisition order
+  and threshold regressions), and the misleading sequential-two-call test named
+  as a concurrency test (real threaded reservation coverage remains). Retained
+  failure-boundary, persistence, restart, threshold, cadence, locking, dispatch,
+  and GUI tests; did not remove them simply because core and ROADMAP share code.
+- Fixed one non-hardware review finding: broker configure already deregistered
+  an existing campaign before attempting a different campaign, but left the HTTP
+  server pointing to that old service on replacement failure. Now notify the
+  existing service-change callback with None after clearing the broker reference,
+  outside the lock and before replacement. This preserves the existing clear-on-
+  replacement policy, synchronizes /get_status and /get_info, and deliberately
+  emits no ready(False) notification that could cause a configure loop. A real
+  broker-handler/Flask regression covers infeasible replacement, no suggestion
+  or false readiness, HTTP idle state, and a successful corrected retry.
+- Removed unused Flask/telemetry imports and an unused test import. Restored
+  Frank Heinrich's requested attribution on the now-shared initial-data phantom
+  guard comment; guard behavior is unchanged. Kept standalone_server.py for
+  compatibility and documented that neither current GUI uses it, rather than
+  deleting an externally callable entrypoint during cleanup.
+- Updated main and ROADMAP READMEs: shared-core/passive ownership, external GUI
+  connection, core GUI guards/unsupported acquisitions, real phantom threshold,
+  failed reconfiguration behavior, and active versus archived test scope. Removed
+  the incorrect optimizer field from the documented configure-ready payload.
+  Recorded deferred hardware work, grid scaling/accounting, partial recording
+  recovery, and explicit unavailable/completed request outcomes.
+- Final validation: all 449 active tests pass (2.572 seconds), reflecting four
+  removals plus two new behavioral regressions from the previous 451. Eight real
+  Streamlit multipage/Flask checks pass again for shared custom port, cache reset,
+  passive variance_target startup, ready Pause, File System lock, monitor storage,
+  Resume, and Stop, with no /run_pse or subprocess launch. Working-tree
+  git diff --check is clean. Logs:
+  /private/tmp/pse-roadmap-final-cleanup-tests.log and
+  /private/tmp/pse-roadmap-final-cleanup-apptest.log (harness:
+  /private/tmp/pse_roadmap_external_server_smoke.py). AMQP/HTTP transport and user
+  config writes were intercepted; no live RabbitMQ, Protocol Studio, hardware,
+  network/browser, DataLad/GIN, or browser downloads were exercised.
+- Before pushing: HEAD remains e89bf5b. Several files have both staged and
+  unstaged changes; the index contains earlier GUI/test versions, not the final
+  working tree. git diff --cached --check flags an old extra EOF blank line in
+  the staged ROADMAP main.py, already absent from its final working-tree version.
+  Stage intended final versions before committing. archive/README.md,
+  archive/roadmap.py, and archive/test_roadmap_acquisition.py remain untracked and
+  need inclusion if the intended archival move is to be pushed. No staging,
+  commits, pushes, archive deletions, or unrelated worktree resets were performed.
 
 ## Context to read next
 

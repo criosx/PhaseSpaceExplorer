@@ -600,14 +600,18 @@ def parameter_input():
     st.session_state['opt_pars'] = parameters_edited
     st.session_state.cfg.pse_opt_pars = parameters_edited.to_dict(orient='records')
 
-def run_control(configuration, gp_discrete_points=None, kwargs=None):
+def run_control(configuration, gp_discrete_points=None, kwargs=None, *, additional_acquisition_functions=()):
     """
     Render existing-object lifecycle controls without loading startup configuration.
     Render settings and restart options only while idle with local configuration
     available. Parameter validation occurs only on an explicit new Start request.
+    Unsupported saved acquisition names show a warning and default to variance,
+    allowing a supported selection through the normal configuration save path.
     :param configuration: (module or None) Configuration helpers needed only for editable startup settings.
     :param gp_discrete_points: (array-like or None, default None) Optional discrete candidate positions.
     :param kwargs: (dict or None, default None) Constructor overrides for application-specific startup.
+    :param additional_acquisition_functions: (sequence of str, default ()) Extra acquisition names
+                                            appended to the idle GP editor; core choices are unchanged by default.
 
     :return: no return value
     """
@@ -643,7 +647,14 @@ def run_control(configuration, gp_discrete_points=None, kwargs=None):
         opts = ['variance', 'ucb', 'lcb', 'maximum', 'minimum', 'gradient', 'total correlation', 'expected improvement',
                 'probability of improvement', 'relative information entropy', 'relative information entropy set',
                 'target probability']
-        idx = opts.index(st.session_state.cfg.acquisition_function)
+        opts.extend(name for name in additional_acquisition_functions if name not in opts)
+        saved_acq = st.session_state.cfg.acquisition_function
+        if saved_acq in opts:
+            idx = opts.index(saved_acq)
+        else:
+            st.warning(f'Saved GP acquisition function {saved_acq!r} is not supported by this GUI. '
+                       "Choose a supported function below; the default is 'variance'.")
+            idx = 0
         opt_acq = col_opt_rc3.selectbox("GP acquisition function", opts, index=idx, disabled=locked)
         st.session_state.cfg.gp_iterations = gp_iter
         st.session_state.cfg.initial_iterations = init_iter

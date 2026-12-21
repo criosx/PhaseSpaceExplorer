@@ -15,6 +15,7 @@ RabbitMQ and ROADMAP are optional integrations.
 | `GUI/` | Streamlit application; launches the core Flask server |
 | `pse.roadmap.broker_worker` | Passive `PSEPointService` and RabbitMQ worker for Protocol Studio |
 | `pse.roadmap.gp_server` | `BrokerGpServer`; exposes the passive service over HTTP and starts its broker worker |
+| `pse/roadmap/GUI/` | ROADMAP Streamlit application; connects to a separately running broker server |
 | `archive/roadmap.py` | Archived legacy liquid-handler/QCMD integration; outside the installed packages |
 
 See [ROADMAP integrations](pse/roadmap/README.md) for broker commands, passive
@@ -178,6 +179,10 @@ while idle. Parameter selection is validated and serialized only when a new
 Start is requested; missing/invalid selection shows a message without submitting
 a request. That preparation copies the payload rather than modifying the caller's
 dataframe or settings. Detailed optimizer validation remains on the server.
+An unsupported saved acquisition name shows a warning and defaults to `variance`,
+allowing a supported selection. The File System page refreshes server status
+before checking its edit lock. Idle setup with configured folders but a missing
+results directory shows File System guidance before directory widgets or saves.
 The grid monitor reads saved coordinate metadata and falls back to cell indices
 when metadata is unavailable, so it also needs no local parameter configuration.
 
@@ -277,8 +282,9 @@ IDs and malformed scalar inputs do not print measurements. GP processing and
 both direct submission APIs produce no measurement stdout; logger/backend
 messages retain their existing behavior. Neither submission API has a verbose flag.
 There are no external-submission, retirement, update-mode, raise-update-error,
-or unknown-trial-warning policy switches. Pending-only persistence and explicit
-finalization are unchanged.
+or unknown-trial-warning policy switches. Point-request pending persistence is handled by the core
+reservation API below. Core also persists successful cancellation/replay; explicit
+finalization retains its existing caller ownership.
 
 Use shared submission for the complete result workflow rather than appending a
 record and submitting it again with the same identity.
@@ -407,12 +413,36 @@ whose boolean return reports completion rather than attempted dispatch.
 Collected results also update the pending-trial snapshot so completed trials
 are not restored as outstanding work after restart.
 
-Passive ROADMAP `request_point()` now delegates GP and grid selection to
-`ask_points(n=1, ...)` under its existing service lock. It preserves registration,
-pending persistence, parameter mapping, and broker context. Initial GP sampling
-now also avoids completed observations. Passive acquisition keeps its configured
-continuous bounds, inserts its placeholder after selection, and leaves training
-to result submission. It does not run the core scheduler.
+`Gp.request_point(bounds=None)` selects and reserves one
+point without starting a measurement worker. It returns `(trial_id, position)`
+or `None` for an empty selection. Callers provide synchronization and lifecycle/
+budget controls. It requires an existing GP optimizer and uses `ask_points(n=1)`
+for selection, including lazy acquisition preparation. The operation order is
+selection, guarded GP phantom insertion, trial registration, grid cursor
+advancement, then pending-file saving. Empty selections skip those later stages.
+Exceptions propagate without rollback: a phantom can remain after registration
+failure, and a save failure retains registration/cursor progress. The method does not change `gp_iteration` or lifecycle status.
+
+Passive ROADMAP `request_point(bounds=None)` delegates to this core API under its service
+lock. It accepts positional/keyword bounds for signature compatibility but ignores
+them, retaining configured continuous bounds and discrete-candidate precedence.
+ROADMAP retains parameter/context construction
+after core returns, and logging. There is no preparation callback. Parameter-
+construction failures now leave the registered/persisted trial and any grid
+cursor advancement intact; no successful response is returned. Its public return remains `(trial_id, parameters, pse_context)`. Initial GP requests
+rely on the shared phantom guard and perform no placeholder predictions. Ready
+requests do not train; eligible unprepared models can train during selection.
+There is no additional training after inserting the new phantom. Active core
+loops keep their existing queue checks and worker-start/persistence order.
+
+`Gp.gpcam_posterior_variance(points, add_noise=None)` shares marginal-variance
+queries between ROADMAP request context and core `gpcam_prediction()`. It accepts
+one position or a batch, delegates with `variance_only=True`, and returns the
+backend's `v(x)` without changing its shape/type. None omits `add_noise`, preserving
+the backend default used by ROADMAP; core prediction explicitly passes False.
+The helper does not prepare/train the model, alter readiness, or save outputs;
+callers own readiness, synchronization, and error handling. ROADMAP retains its
+guard and best-effort fallback to None after phantom insertion and reservation.
 
 When selection has no candidate, `request_point()` returns `None` without
 registering work, inserting a placeholder, advancing the cursor, or saving.
@@ -521,11 +551,13 @@ initial-data guard. It does not train or refresh prediction/plot outputs. Cancel
 trials do not consume the budget: `gp_iteration` becomes completed observations
 plus remaining pending registrations. Grid observations/counts and cursor stay
 unchanged. A late result for a cancelled identity is ignored.
-Core callers own synchronization and pending-file persistence; ROADMAP retains
-its lock, logging, and pending save around the core operation. Cancellation does
-not stop or join measurement workers or physical experiments. Model errors
-propagate after retirement without rollback; no pending snapshot is saved by the
-ROADMAP wrapper if model refresh fails.
+Core saves pending trials after successful model refresh (or retirement in grid
+mode), including an empty snapshot after the final cancellation. Unknown IDs do
+not save. Callers own synchronization; ROADMAP retains its lock and logs after
+core succeeds. Cancellation does not stop or join workers or physical experiments.
+Model errors propagate after retirement/accounting without rollback or saving.
+Save failures propagate after the in-memory change; the atomic snapshot writer
+leaves the previous file intact if writing/replacement fails.
 
 `Gp.notify_in_flight(trial_id, params)` registers or replays pending work using
 optimized parameter names. Matching replay keeps the same pending record and
@@ -533,10 +565,13 @@ storage label; conflicting positions, finished IDs, and missing/nonfinite values
 are rejected. Existing GP model data and eligible phantoms are refreshed without
 training or prediction/plot outputs. `gp_iteration` becomes real observations
 plus pending registrations, so replay does not double-count budget usage. Before
-initialization, only registration/accounting occurs; no model or worker is created.
-Grid observations and cursor stay unchanged. Core callers synchronize and save;
-ROADMAP retains its lock, success log, and subsequent pending-file save. A model
-error propagates after registration, leaving the identity available for retry.
+initialization, registration/accounting and saving occur without creating a model
+or worker. Grid observations and cursor stay unchanged. Core saves after successful
+refresh, including matching replays; ROADMAP retains its lock and logs success
+after the core save. Registration/validation/model errors propagate before saving;
+a model error retains registration/accounting for idempotent retry. Save failures
+also propagate without undoing registration. Low-level register_trial() and
+complete_trial() still leave persistence to their composite callers.
 
 `work_on_iteration()` registers a core trial before starting its worker and
 puts `trial_id` in the measurement entry. Custom `do_measurement()` overrides
@@ -614,8 +649,10 @@ Run the suite from the repository root in an environment with the core installed
 python -m unittest discover -s tests -v
 ```
 
-Tests use the standard-library runner. AMQP transports and liquid-handler imports
-are mocked, so RabbitMQ, `roadmap-broker-client`, and `lh_manager` are not required.
-The suite covers core server lifecycle, broker dispatch and service behavior,
-ROADMAP pause/resume, and acquisition functions against the installed gpCAM API.
+Tests use the standard-library runner. AMQP transports and optional GUI dependencies
+are isolated in unit tests, so RabbitMQ, `roadmap-broker-client`, Streamlit, and
+`lh_manager` are not required by the active suite. The suite exercises the real
+core scientific implementation with the installed gpCAM, plus server lifecycle,
+broker dispatch, service locking, recovery, training cadence, persistence failures,
+and GUI guards. Archived liquid-handler/acquisition tests are outside this suite.
 Live broker and hardware integration must be checked in their deployment environments.
