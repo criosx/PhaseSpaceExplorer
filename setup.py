@@ -11,7 +11,7 @@ setup(
     description='GP and Gridsearch Phase Space Exploration',
     install_requires=[
         'flask',
-        'gpcam',
+        'gpcam>=8.7.0',
         'matplotlib',
         'numpy',
         'pandas',

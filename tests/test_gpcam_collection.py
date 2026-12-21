@@ -22,7 +22,7 @@ class TestGpCAMCollection(unittest.TestCase):
         gp = self.gp
         gp.my_ae = Mock()
         gp.my_ae.posterior_mean.return_value = {'m(x)': np.array([.75])}
-        gp.my_ae.get_hyperparameters.return_value = np.array([1., 2.])
+        gp.my_ae.hyperparameters = np.array([1., 2.])
         gp.mutual_information_gpcam = .125
         self.effects = Mock()
         for name in ('gpcam_train', 'gpcam_prediction', 'plot_results',

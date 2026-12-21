@@ -129,7 +129,7 @@ class TestGpCAMDataset(unittest.TestCase):
         np.testing.assert_array_equal(gp.my_ae.x_data, [[1., 0.]])
         np.testing.assert_array_equal(np.asarray(gp.my_ae.y_data).reshape(-1), [4.])
         np.testing.assert_allclose(np.asarray(gp.my_ae.noise_variances).reshape(-1), [.02])
-        np.testing.assert_array_equal(gp.my_ae.get_hyperparameters(), hyperparameters)
+        np.testing.assert_array_equal(gp.my_ae.hyperparameters, hyperparameters)
         self.assertEqual(gp.gp_iteration, 1)
 
     def test_empty_stream_refresh_clears_optimizer_and_preserves_hyperparameters(self):
